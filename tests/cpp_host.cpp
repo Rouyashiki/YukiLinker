@@ -1757,6 +1757,211 @@ void check_trusted_key_writer(yukilinker::Runtime& runtime, const char* director
          writer.value.close().private_mapping_unmapped());
 }
 
+int (*resolve_dynamic_answer(const yukilinker_c_image_observer_notice& notice))() {
+  const auto* phdrs = static_cast<const ElfW(Phdr)*>(notice.program_headers);
+  const ElfW(Dyn)* dynamic = nullptr;
+  for (size_t i = 0; i < notice.program_header_count; ++i) {
+    if (phdrs[i].p_type == PT_DYNAMIC) {
+      dynamic = reinterpret_cast<const ElfW(Dyn)*>(notice.load_bias + phdrs[i].p_vaddr);
+      break;
+    }
+  }
+  if (!dynamic) return nullptr;
+  const ElfW(Sym)* symtab = nullptr;
+  const char* strtab = nullptr;
+  size_t strsz = 0;
+  for (const ElfW(Dyn)* entry = dynamic; entry->d_tag != DT_NULL; ++entry) {
+    if (entry->d_tag == DT_SYMTAB)
+      symtab = reinterpret_cast<const ElfW(Sym)*>(notice.load_bias + entry->d_un.d_ptr);
+    else if (entry->d_tag == DT_STRTAB)
+      strtab = reinterpret_cast<const char*>(notice.load_bias + entry->d_un.d_ptr);
+    else if (entry->d_tag == DT_STRSZ)
+      strsz = static_cast<size_t>(entry->d_un.d_val);
+  }
+  if (!symtab || !strtab || !strsz) return nullptr;
+  const uintptr_t limit = reinterpret_cast<uintptr_t>(strtab);
+  for (const ElfW(Sym)* sym = symtab; reinterpret_cast<uintptr_t>(sym + 1) <= limit; ++sym) {
+    if (sym->st_name >= strsz || sym->st_shndx == SHN_UNDEF) continue;
+    if (strcmp(strtab + sym->st_name, "module_answer") == 0)
+      return reinterpret_cast<int (*)()>(notice.load_bias + sym->st_value);
+  }
+  return nullptr;
+}
+
+void exercise_image_observer(yukilinker::Runtime& runtime, const char* path) {
+  char long_origin[512]{};
+  memset(long_origin, 'x', sizeof(long_origin) - 20);
+  memcpy(long_origin + sizeof(long_origin) - 20, "/anon-observer.so", 18);
+
+  struct State {
+    yukilinker::Runtime* runtime = nullptr;
+    const char* expected_long_origin = nullptr;
+    int pre_init_answer = -1;
+    int pre_unmap_answer = -1;
+    unsigned pre_init = 0;
+    unsigned pre_unmap = 0;
+    unsigned retired = 0;
+    unsigned dep_pre_unmap = 0;
+    unsigned dep_retired = 0;
+    bool saw_long_retired = false;
+    bool block_unmap = true;
+    bool block_consumer = false;
+  } state{&runtime, long_origin};
+
+  yukilinker_c_image_observer_services services{};
+  services.size = sizeof(services);
+  services.version = YUKILINKER_C_IMAGE_OBSERVER_VERSION;
+  services.context = &state;
+  services.notify = [](void* ctx, const yukilinker_c_image_observer_notice* notice) -> uint32_t {
+    auto* s = static_cast<State*>(ctx);
+    assert(s && notice && notice->size == sizeof(*notice) && notice->origin);
+    if (notice->event == YUKILINKER_C_OBSERVER_PRE_INIT) {
+      auto lease = s->runtime->lease(notice->image, yukilinker::LeaseKind::Observer);
+      assert(lease && lease.value.release() == yukilinker::Code::Ok);
+      if (auto* fn = resolve_dynamic_answer(*notice)) s->pre_init_answer = fn();
+      ++s->pre_init;
+      return YUKILINKER_C_OK;
+    }
+    if (notice->event == YUKILINKER_C_OBSERVER_PRE_UNMAP) {
+      if (strstr(notice->origin, "libkey_provider.so") != nullptr) {
+        ++s->dep_pre_unmap;
+        return YUKILINKER_C_OK;
+      }
+      if (strstr(notice->origin, "libkey_consumer.so") != nullptr) {
+        ++s->pre_unmap;
+        return s->block_consumer ? YUKILINKER_C_BUSY : YUKILINKER_C_OK;
+      }
+      auto* fn = resolve_dynamic_answer(*notice);
+      assert(fn != nullptr);
+      s->pre_unmap_answer = fn();
+      ++s->pre_unmap;
+      return s->block_unmap ? YUKILINKER_C_BUSY : YUKILINKER_C_OK;
+    }
+    if (notice->event == YUKILINKER_C_OBSERVER_RETIRED) {
+      if (strcmp(notice->origin, s->expected_long_origin) == 0) s->saw_long_retired = true;
+      if (strstr(notice->origin, "libkey_provider.so") != nullptr) ++s->dep_retired;
+      ++s->retired;
+    }
+    return YUKILINKER_C_OK;
+  };
+
+  assert(runtime.bind_image_observer(&services) == yukilinker::Code::Ok);
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  yukilinker::OpenOptions anon_opts;
+  anon_opts.native.file_backed = 0;
+  anon_opts.native.origin = long_origin;
+  auto mod = runtime.open_fd(fd, anon_opts);
+  assert(close(fd) == 0 && mod);
+  assert(state.pre_init == 1 && state.pre_init_answer == 0);
+  assert(mod.value.symbol<int (*)()>("module_answer").value() == 42);
+
+  const pid_t child = controlled_fork(runtime);
+  if (!child) {
+    auto child_ctx = runtime.context();
+    assert(child_ctx);
+    yukilinker::OpenOptions child_opts;
+    child_opts.native.context = child_ctx.native_handle();
+    auto child_mod = runtime.open_path(path, child_opts);
+    assert(child_mod && state.pre_init == 1);
+    assert(child_mod.value.close().private_mapping_unmapped());
+    assert(state.pre_unmap == 0 && state.retired == 0 && child_ctx.destroy());
+
+    // Thread exit inside PRE_INIT must mark the image as having started execution.
+    yukilinker_c_image_id abandoned_id{};
+    yukilinker_c_image_observer_services exit_obs{};
+    exit_obs.size = sizeof(exit_obs);
+    exit_obs.version = YUKILINKER_C_IMAGE_OBSERVER_VERSION;
+    exit_obs.context = &abandoned_id;
+    exit_obs.notify = [](void* ctx, const yukilinker_c_image_observer_notice* notice) -> uint32_t {
+      if (notice->event == YUKILINKER_C_OBSERVER_PRE_INIT) {
+        *static_cast<yukilinker_c_image_id*>(ctx) = notice->image;
+        pthread_exit(nullptr);
+      }
+      return YUKILINKER_C_OK;
+    };
+    assert(runtime.bind_image_observer(&exit_obs) == yukilinker::Code::Ok);
+    struct ExitOpen {
+      yukilinker::Runtime* rt;
+      const char* target;
+    } exit_arg{&runtime, path};
+    pthread_t exit_worker{};
+    assert(pthread_create(
+               &exit_worker, nullptr,
+               [](void* arg) -> void* {
+                 auto* a = static_cast<ExitOpen*>(arg);
+                 yukilinker::OpenOptions exit_opts;
+                 exit_opts.native.force_load = 1;
+                 (void)a->rt->open_path(a->target, exit_opts);
+                 return nullptr;
+               },
+               &exit_arg) == 0);
+    assert(pthread_join(exit_worker, nullptr) == 0);
+    assert(abandoned_id.generation != 0);
+    yukilinker_c_image_record abandoned_rec{};
+    abandoned_rec.size = sizeof(abandoned_rec);
+    assert(yukilinker_c_image_query(runtime.native_handle(), abandoned_id, &abandoned_rec) ==
+           YUKILINKER_C_OK);
+    assert(abandoned_rec.phase == YUKILINKER_C_IMAGE_FAILED &&
+           (abandoned_rec.nodelete_reasons & YUKILINKER_C_NODELETE_FAILED_EXECUTION) != 0 &&
+           abandoned_rec.mapping_size != 0);
+    _exit(0);
+  }
+  int child_status = 0;
+  assert(waitpid(child, &child_status, 0) == child && child_status == 0);
+
+  auto retained = mod.value.close();
+  assert(retained.handle_valid() && !retained.private_mapping_unmapped());
+  assert(state.pre_unmap == 1 && state.pre_unmap_answer == 0 && state.retired == 0);
+
+  state.block_unmap = false;
+  auto unmapped = mod.value.close();
+  assert(!unmapped.handle_valid() && unmapped.private_mapping_unmapped());
+  assert(state.pre_unmap == 2 && state.retired == 1 && state.saw_long_retired);
+
+  // Vetoing PRE_UNMAP on a consumer must retain its reachable PRIVATE dependencies and report
+  // RETRY (not IO_ERROR) on sealed namespace retirement until the observer releases it.
+  const char* slash = strrchr(path, '/');
+  assert(slash != nullptr);
+  char dir[4096]{};
+  const size_t dir_len = static_cast<size_t>(slash - path);
+  assert(dir_len < sizeof(dir));
+  memcpy(dir, path, dir_len);
+  char consumer_path[4096]{};
+  snprintf(consumer_path, sizeof(consumer_path), "%s/libkey_consumer.so", dir);
+
+  auto dep_ctx = runtime.context(dir);
+  assert(dep_ctx);
+  auto dep_scope = runtime.namespace_create(&dep_ctx);
+  assert(dep_scope);
+  yukilinker::OpenOptions dep_opts;
+  dep_opts.native.namespace_scope = dep_scope.native_handle();
+  state.block_consumer = true;
+  auto consumer = runtime.open_path(consumer_path, dep_opts);
+  assert(consumer);
+  const auto bindings = consumer.value.symbol<int (*)()>("fixture_key_bindings");
+  assert(bindings && bindings.value() == 1);
+
+  const unsigned before_unmap = state.pre_unmap;
+  auto dep_held = consumer.value.close();
+  assert(dep_held.handle_valid() && !dep_held.private_mapping_unmapped());
+  assert(state.pre_unmap == before_unmap + 1 && state.dep_pre_unmap == 0 && state.dep_retired == 0);
+  assert(bindings.value() == 1);
+  assert(consumer.value.forget() == yukilinker::Code::Ok && !consumer.value);
+
+  assert(dep_scope.destroy() == yukilinker::Code::Retry && dep_scope);
+  assert(dep_scope.destroy() == yukilinker::Code::Retry && dep_scope);
+  assert(state.dep_pre_unmap == 0 && state.dep_retired == 0 && bindings.value() == 1);
+
+  state.block_consumer = false;
+  assert(dep_scope.destroy() == yukilinker::Code::Ok && !dep_scope);
+  assert(state.dep_pre_unmap == 1 && state.dep_retired == 1);
+  assert(dep_ctx.destroy() && !dep_ctx);
+
+  assert(runtime.bind_image_observer(nullptr) == yukilinker::Code::Ok);
+  puts("PASS C++ image observer pre-init, fork inheritance, pre-unmap retention and retirement");
+}
+
 void check_key_retirement(yukilinker::Runtime& runtime, const char* directory, bool trusted) {
   yukilinker::OpenOptions options;
   options.native.trusted_runtime = trusted;
@@ -1907,6 +2112,7 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
 #if defined(__riscv) && __riscv_xlen == 64
   check_riscv_spill_stats(runtime, fail_mapping);
 #endif
+  exercise_image_observer(runtime, path);
   exercise_relro_mapping(runtime, directory, path);
   if (test_loader_page_size() == 16384) exercise_16k_page_mode(runtime, services, directory, path);
   auto context_source = runtime.context(directory);

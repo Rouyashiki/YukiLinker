@@ -433,4 +433,27 @@ static_assert(sizeof(yukilinker_c_close_result) == 1152);
 static_assert(offsetof(yukilinker_c_close_result, handle_valid) == 1144);
 static_assert(sizeof(yukilinker_c_runtime_stats) == 120);
 
+static_assert(YUKILINKER_C_IMAGE_OBSERVER_VERSION == 1U);
+static_assert(YUKILINKER_C_OBSERVER_PRE_INIT == 1 && YUKILINKER_C_OBSERVER_PRE_UNMAP == 2 &&
+              YUKILINKER_C_OBSERVER_RETIRED == 3);
+static_assert(offsetof(yukilinker_c_image_observer_notice, size) == 0);
+static_assert(offsetof(yukilinker_c_image_observer_notice, event) == 4);
+static_assert(offsetof(yukilinker_c_image_observer_notice, image) == 8);
+static_assert(offsetof(yukilinker_c_image_observer_notice, load_bias) == 24);
+static_assert(offsetof(yukilinker_c_image_observer_notice, mapping_start) == 24 + kWord);
+static_assert(offsetof(yukilinker_c_image_observer_notice, mapping_size) == 24 + kWord * 2);
+static_assert(offsetof(yukilinker_c_image_observer_notice, program_headers) == 24 + kWord * 3);
+static_assert(offsetof(yukilinker_c_image_observer_notice, program_header_count) == 24 + kWord * 4);
+static_assert(offsetof(yukilinker_c_image_observer_notice, mapping_flags) == 24 + kWord * 5);
+static_assert(offsetof(yukilinker_c_image_observer_notice, reserved) == 28 + kWord * 5);
+static_assert(offsetof(yukilinker_c_image_observer_notice, origin) == 32 + kWord * 5);
+static_assert(sizeof(yukilinker_c_image_observer_notice) == 32 + kWord * 6);
+static_assert(alignof(yukilinker_c_image_observer_notice) == 8);
+static_assert(offsetof(yukilinker_c_image_observer_services, size) == 0);
+static_assert(offsetof(yukilinker_c_image_observer_services, version) == 4);
+static_assert(offsetof(yukilinker_c_image_observer_services, context) == 8);
+static_assert(offsetof(yukilinker_c_image_observer_services, notify) == 8 + kWord);
+static_assert(sizeof(yukilinker_c_image_observer_services) == 8 + kWord * 2);
+static_assert(alignof(yukilinker_c_image_observer_services) == kWord);
+
 }  // namespace yukilinker::internal::abi_layout

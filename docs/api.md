@@ -60,6 +60,7 @@ and handle validity. A retained handle remains usable according to that outcome.
 | Links and imports | `namespace_link`, `namespace_links`, `namespace_host_import`, `namespace_host_imports`, `query_host_import_refusal` |
 | Copied views | `image_query`, `query_image_detail`, `image_dependencies`, `image_program_headers`, `query_address`, `iterate_images` |
 | Snapshots | `snapshot_acquire`, `snapshot_image`, `snapshot_mapping`, `snapshot_program_headers`, `snapshot_release` |
+| Synchronous image lifecycle observer | `image_observer_bind` |
 | Leases | `image_acquire`, `image_release` |
 | Events and waits | `read_events`, `wait_timeout`, `load_waits` |
 | Controlled fork | `prepare_fork`, `after_fork` |
@@ -93,3 +94,31 @@ exceptions and RTTI disabled.
 
 The C and C++ hosts provide executable examples. See the
 [lifecycle guide](lifecycle.md) for release and Core handoff requirements.
+
+## Synchronous image lifecycle observer
+
+`yukilinker_c_image_observer_bind` (`Runtime::bind_image_observer`) registers an
+optional version 1 synchronous observer for `PRIVATE` ELF images (`YUKILINKER_C_FEATURE_IMAGE_OBSERVER`).
+Pass `NULL` to detach when no notification callback is in flight. Rebinding,
+detaching or destroying the runtime while an observer callback is executing
+returns `YUKILINKER_C_BUSY`.
+
+Callbacks run under a `CallbackGuard` with the runtime operation lock released,
+so observers (such as an inline hook engine) may acquire their own locks and
+query or lease the reported image without lock-order inversion:
+
+- `YUKILINKER_C_OBSERVER_PRE_INIT`: dispatched after all dependencies of the
+  image have initialized, relocations have completed and `PT_GNU_RELRO` ranges
+  are read-only, immediately before `DT_INIT` and `DT_INIT_ARRAY` run.
+- `YUKILINKER_C_OBSERVER_PRE_UNMAP`: dispatched during collection after
+  destructors and process-exit callbacks have retired, before the image is
+  sealed for `munmap`. Returning `YUKILINKER_C_BUSY` retains the mapping and
+  its reachable `PRIVATE` dependencies as held closing copies so a later
+  `close`, `namespace_destroy` (`YUKILINKER_C_RETRY`) or collection can retry
+  once external in-flight callers drain.
+- `YUKILINKER_C_OBSERVER_RETIRED`: dispatched after the mapping has been
+  unmapped and the image has been unregistered, carrying the image identity and
+  a copied origin string.
+
+A fork child clears any inherited observer registration and bumps the observer
+epoch so parent callbacks are not invoked in the child until explicitly rebound.

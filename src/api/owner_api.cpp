@@ -3,6 +3,7 @@
 
 #include "../internal/caller_stubs.hpp"
 #include "../internal/host_imports.hpp"
+#include "../internal/image_observer.hpp"
 #include "../internal/registry.hpp"
 #include "../internal/runtime_model.hpp"
 
@@ -96,6 +97,7 @@ uint32_t destroy_owner(void* opaque) {
     return 0;
   }
   // The storage stays behind as a tombstone; no later handle can match it.
+  image_observer_retire();
   modules_free_state();
   __atomic_store_n(&g_runtime_owner, static_cast<Runtime*>(nullptr), __ATOMIC_RELEASE);
   return 1;

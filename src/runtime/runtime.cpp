@@ -12,6 +12,9 @@
 
 #include "../internal/caller_stubs.hpp"
 #include "../internal/host_imports.hpp"
+#if defined(YUKILINKER_RUNTIME)
+#include "../internal/image_observer.hpp"
+#endif
 #include "../internal/private_pthread_keys.hpp"
 #include "../internal/registry.hpp"
 #include "../internal/runtime_model.hpp"
@@ -496,6 +499,9 @@ bool initialize_graph(ImageState* image) {
   if (initialized) {
     image->executed = true;
     if (g_operation_error) g_operation_error->execution_started = 1;
+#if defined(YUKILINKER_RUNTIME)
+    if (!image->host) image_observer_pre_init(image);
+#endif
     initialized = run_initializers(image);
   }
   if (!initialized) {
@@ -1082,13 +1088,37 @@ bool reached_from_kept(const ImageState* target) {
   const uint64_t visit = ++g_graph_visit;
   for (auto* image = g_first_image; image; image = image->next) {
     if (image == target || image->graph_visit == visit ||
-        (image->phase == Phase::Closing && !held_image(image) && !reentry_kept(image)))
+        (image->phase == Phase::Closing && !held_image(image) && !reentry_kept(image) &&
+         !image->observer_kept))
       continue;
     reach_image(image, visit);
     if (target->graph_visit == visit) return true;
   }
   return false;
 }
+
+#if YUKILINKER_FULL
+bool reached_from_observer_kept(const ImageState* target) {
+  if (held_image(target) || reentry_kept(target) || target->lifecycle.initialized) return false;
+  const uint64_t visit = ++g_graph_visit;
+  for (auto* image = g_first_image; image; image = image->next) {
+    if (!image->observer_kept || image->graph_visit == visit) continue;
+    reach_image(image, visit);
+    if (target->graph_visit == visit) return true;
+  }
+  return false;
+}
+#endif
+
+#if defined(YUKILINKER_RUNTIME)
+[[gnu::noinline]] void retire_and_notify_observer(yukilinker_c_image_id id, ImageState* image,
+                                                  bool* complete) {
+  char retired_origin[sizeof(image->origin)]{};
+  (void)snprintf(retired_origin, sizeof(retired_origin), "%s", image->origin);
+  if (!free_image_state(image)) *complete = false;
+  image_observer_retired(id, retired_origin);
+}
+#endif
 
 // The generations of a pass's Closing images: each is looked up again after every lock drop, so a
 // pointer the drop may have freed is never followed. Empty when the array cannot be had, and the
@@ -1177,7 +1207,11 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
   }
   if (!candidate) return true;
   {
-    for (auto* image = g_first_image; image; image = image->next) image->marked = false;
+    for (auto* image = g_first_image; image; image = image->next) {
+      image->marked = false;
+      image->observer_kept = false;
+      image->pre_unmap_checked = false;
+    }
     // What holds an image for good, or until its holder lets it go: a reference, a pin, a flag, an
     // open under way, a scope's retirement still ahead of a return-address hold.
     for (auto* image = g_first_image; image; image = image->next)
@@ -1255,6 +1289,36 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
     if (!last) break;
     run_finalizers(last);
   }
+#if defined(YUKILINKER_RUNTIME)
+  if (image_observer_active()) {
+    const auto pre_unmappable = [](const ImageState* image) {
+      return image->phase == Phase::Closing && !image->host && !image->mapping_released &&
+             !image->pre_unmap_checked && !image->lifecycle.initialized && !held_image(image) &&
+             !reentry_kept(image);
+    };
+    const auto query_pre_unmap = [](ImageState* image) {
+      image->pre_unmap_checked = true;
+      if (reached_from_kept(image)) return;
+      if (!image_observer_pre_unmap(image)) image->observer_kept = true;
+    };
+    if (closing.build(pre_unmappable)) {
+      closing.sort_by_initialization();
+      for (size_t i = 0; i < closing.count; ++i) {
+        auto* image = image_by_generation(closing.entries[i].generation);
+        if (image && pre_unmappable(image)) query_pre_unmap(image);
+      }
+    }
+    for (;;) {
+      ImageState* last = nullptr;
+      for (auto* image = g_first_image; image; image = image->next)
+        if (pre_unmappable(image) &&
+            (!last || image->initialization_order > last->initialization_order))
+          last = image;
+      if (!last) break;
+      query_pre_unmap(last);
+    }
+  }
+#endif
   // The calls below drop the lock, and another thread's failure sweep can free a neighbour
   // meanwhile, so each round looks up the next image again instead of keeping a pointer.
   for (auto* image = g_first_image; image; image = image->next)
@@ -1288,7 +1352,7 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
         // collection that finds the image unheld retires it; a hold by a call its own code made
         // ends only with its scope's retirement.
         keep_callback_image(image);
-      } else if (image->lifecycle.initialized || reached_from_kept(image)) {
+      } else if (image->observer_kept || image->lifecycle.initialized || reached_from_kept(image)) {
         if (image->lifecycle.blocked_cleanup_pass == g_collection_pass) {
           *complete = false;
           unmapped = false;
@@ -1307,6 +1371,17 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
           wake_collect_waiters();
           continue;
         }
+#if defined(YUKILINKER_RUNTIME)
+        if (!image->host && !image->pre_unmap_checked) {
+          image->pre_unmap_checked = true;
+          if (!image_observer_pre_unmap(image)) {
+            image->observer_kept = true;
+            image->closing_pass = 0;
+            wake_collect_waiters();
+            continue;
+          }
+        }
+#endif
         // libc removal dropped the lock. Close admission before the final pin check so even a
         // reentrant key write on this thread cannot pin the image between the check and munmap.
         const bool was_releasing = image->releasing;
@@ -1317,7 +1392,7 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
           keep_callback_image(image);
           continue;
         }
-        if (image->lifecycle.initialized || reached_from_kept(image)) {
+        if (image->observer_kept || image->lifecycle.initialized || reached_from_kept(image)) {
           image->releasing = was_releasing;
           image->closing_pass = 0;
           wake_collect_waiters();
@@ -1382,9 +1457,20 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
           image->closing_pass = 0;
           continue;
         }
+#if defined(YUKILINKER_RUNTIME)
+        const yukilinker_c_image_id retired_id =
+            image->host ? yukilinker_c_image_id{}
+                        : yukilinker_c_image_id{image->generation, image->namespace_id};
+#endif
         unregister_image(image);
         discard_exit_callbacks(image);
-        if (!free_image_state(image)) *complete = false;
+#if defined(YUKILINKER_RUNTIME)
+        if (retired_id.generation && image_observer_active())
+          retire_and_notify_observer(retired_id, image, complete);
+        else
+#endif
+            if (!free_image_state(image))
+          *complete = false;
       }
     }
   }
@@ -1535,10 +1621,16 @@ uint32_t retire_scope_images(Context* scope) {
   // a refusal could no longer mean that nothing changed.
   scope->retirement = Retirement::kDestroying;
   // Another context's dead copy is that context's business; only what is left of scope counts.
-  (void)collect_images_internal();
-  for (auto* image = g_first_image; image; image = image->next)
-    if (image->context == scope) return YUKILINKER_C_IO_ERROR;
-  return YUKILINKER_C_OK;
+  const bool collected = collect_images_internal();
+  bool any_left = false;
+  bool non_observer_left = false;
+  for (auto* image = g_first_image; image; image = image->next) {
+    if (image->context != scope) continue;
+    any_left = true;
+    if (!reached_from_observer_kept(image)) non_observer_left = true;
+  }
+  if (!any_left) return YUKILINKER_C_OK;
+  return collected && !non_observer_left ? YUKILINKER_C_RETRY : YUKILINKER_C_IO_ERROR;
 }
 
 bool other_thread_states() {
@@ -1714,6 +1806,7 @@ void abandon_callback_frames(void* innermost) {
   abandon_exit_cleanup(pthread_self(), false);
 #if defined(YUKILINKER_RUNTIME)
   modules_abandon_thread(pthread_self());
+  image_observer_abandon_thread(pthread_self());
 #endif
   abandon_waits();
   size_t admissions = 0;

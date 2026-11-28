@@ -69,6 +69,7 @@ set(YUKILINKER_RUNTIME_SOURCES
   ${YUKILINKER_LOADER_SOURCES}
   src/api/c_api.cpp
   src/api/caller_stubs.cpp
+  src/api/image_observer.cpp
   src/api/owner_api.cpp
   src/api/module_api.cpp
   src/dependency/host_imports.cpp

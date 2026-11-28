@@ -8,6 +8,7 @@
 #if defined(YUKILINKER_RUNTIME)
 #include "../internal/caller_stubs.hpp"
 #include "../internal/host_imports.hpp"
+#include "../internal/image_observer.hpp"
 #endif
 #include "../internal/android_fork_mutex.hpp"
 #include "../internal/private_pthread_keys.hpp"
@@ -709,6 +710,7 @@ void unlock_after_fork(int child) {
     }
 #if defined(YUKILINKER_RUNTIME)
     modules_after_fork();
+    image_observer_after_fork();
 #endif
     size_t admissions = recovered.restored_depth;
     auto* frames = static_cast<CallbackGuard*>(pthread_getspecific(g_callback_key));
@@ -723,6 +725,8 @@ void unlock_after_fork(int child) {
       image->tls_destructor_calls = 0;
       // The other threads' calls are gone with them; this thread's are counted again below.
       image->caller_calls = 0;
+      image->observer_kept = false;
+      image->pre_unmap_checked = false;
       // A paused close or a sealed context resumes only the finalizers that had not begun.
       if (image->phase == Phase::Closing && (paused_close || context_sealed(image->context)))
         continue;

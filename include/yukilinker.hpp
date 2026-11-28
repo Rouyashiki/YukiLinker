@@ -399,6 +399,10 @@ class Runtime {
     return {Lease::adopt(handle_, token), error};
   }
 
+  Code bind_image_observer(const yukilinker_c_image_observer_services* services) noexcept {
+    return static_cast<Code>(yukilinker_c_image_observer_bind(handle_, services));
+  }
+
  private:
   yukilinker_c_runtime* handle_ = nullptr;
 };

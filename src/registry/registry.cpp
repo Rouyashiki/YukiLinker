@@ -10,6 +10,7 @@
 #include "../internal/abi_layout.hpp"
 #include "../internal/enumeration.hpp"
 #include "../internal/host_imports.hpp"
+#include "../internal/image_observer.hpp"
 #include "../internal/token_index.hpp"
 
 namespace yukilinker::internal {
@@ -220,7 +221,7 @@ NamespaceToken* find_namespace(void* opaque) {
 }
 
 bool registry_has_holders() {
-  return g_runtime_snapshots != nullptr || g_runtime_leases != nullptr;
+  return g_runtime_snapshots != nullptr || g_runtime_leases != nullptr || image_observer_busy();
 }
 
 uint32_t query_handle_record(void* handle, yukilinker_c_image_record* record) {
@@ -276,7 +277,7 @@ uint32_t registry_namespace_destroy(void* opaque) {
       context->waiting_opens)
     return YUKILINKER_C_BUSY;
   // Its images go with it, RTLD_GLOBAL ones included. BUSY changed nothing; once the namespace is
-  // sealed, IO_ERROR means part of it is retired and the next call resumes.
+  // sealed, RETRY or IO_ERROR means part of it is retired and the next call resumes.
   if (const uint32_t retired = retire_scope_images(context); retired != YUKILINKER_C_OK)
     return retired;
   // Retirement drops the lock for finalizers; look the token up again.

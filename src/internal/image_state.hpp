@@ -161,6 +161,8 @@ struct ImageState {
   // collection reports the failure once, not once per retry, so the event ring keeps the rest.
   bool cleanup_reported = false;
   bool mapping_released = false;
+  bool observer_kept = false;
+  bool pre_unmap_checked = false;
   SoHandle handle_storage;
   // Bootstrap uses the address, the runtime exports a generation-checked token.
   // Both refer to this image's own storage until its last cleanup has completed.

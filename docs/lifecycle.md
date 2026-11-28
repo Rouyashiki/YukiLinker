@@ -21,6 +21,10 @@ released wrapper while other owners protect the image.
 Shutdown can refuse before it begins or return a resumable state after crossing
 its admission boundary. Finish outstanding modules and observations, retry
 cleanup, destroy runtime, then retire Core from an external continuation.
+When a synchronous image observer is bound via `yukilinker_c_image_observer_bind`,
+returning `YUKILINKER_C_BUSY` from `YUKILINKER_C_OBSERVER_PRE_UNMAP` keeps the
+closing `PRIVATE` mapping alive across `close` until a subsequent retry observes
+`YUKILINKER_C_OK`; `after_fork` clears the observer binding in the child.
 
 ## Bootstrap protocol
 

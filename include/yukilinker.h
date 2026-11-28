@@ -728,7 +728,8 @@ enum yukilinker_c_feature {
   YUKILINKER_C_FEATURE_GENERATION_HANDLES = 25,
   YUKILINKER_C_FEATURE_RESOURCE_LIMITS = 26,
   YUKILINKER_C_FEATURE_TRUSTED_HANDOFF = 27,
-  YUKILINKER_C_FEATURE_CONTROLLED_FORK = 28
+  YUKILINKER_C_FEATURE_CONTROLLED_FORK = 28,
+  YUKILINKER_C_FEATURE_IMAGE_OBSERVER = 32
 };
 
 /* Pure queries: no allocation, runtime state, TLS keys or atfork registration. */
@@ -957,6 +958,35 @@ YUKILINKER_C_API void yukilinker_c_after_fork(yukilinker_c_runtime* runtime, int
 /* Best-effort host diagnostic only; does not release ownership or execute private module code. */
 YUKILINKER_C_API void yukilinker_c_report_unreleased(yukilinker_c_runtime* runtime,
                                                      const char* object);
+
+#define YUKILINKER_C_IMAGE_OBSERVER_VERSION 1U
+
+enum yukilinker_c_image_observer_event {
+  YUKILINKER_C_OBSERVER_PRE_INIT = 1,
+  YUKILINKER_C_OBSERVER_PRE_UNMAP = 2,
+  YUKILINKER_C_OBSERVER_RETIRED = 3
+};
+typedef struct yukilinker_c_image_observer_notice {
+  uint32_t size, event;
+  yukilinker_c_image_id image;
+  uintptr_t load_bias, mapping_start;
+  size_t mapping_size;
+  const void* program_headers;
+  size_t program_header_count;
+  uint32_t mapping_flags, reserved;
+  const char* origin;
+} yukilinker_c_image_observer_notice;
+typedef struct yukilinker_c_image_observer_services {
+  uint32_t size, version;
+  void* context;
+  uint32_t (*notify)(void* context, const yukilinker_c_image_observer_notice* notice);
+} yukilinker_c_image_observer_services;
+
+/* Synchronous PRIVATE image lifecycle observer. Callbacks run without the
+ * runtime's operation lock and must not throw. Returning YUKILINKER_C_BUSY
+ * from PRE_UNMAP retains the mapping for a later close/collection retry. */
+YUKILINKER_C_API uint32_t yukilinker_c_image_observer_bind(
+    yukilinker_c_runtime* runtime, const yukilinker_c_image_observer_services* services);
 
 #ifdef __cplusplus
 }

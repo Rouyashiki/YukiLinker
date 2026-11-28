@@ -25,8 +25,85 @@ _Static_assert(sizeof(yukilinker_c_close_result) == 1152, "by-value close result
 _Static_assert(sizeof(yukilinker_c_early_packet_header) == 24, "packet header layout");
 _Static_assert(sizeof(yukilinker_c_early_packet_entry) == 844, "packet entry layout");
 _Static_assert(YUKILINKER_C_EARLY_PACKET_VERSION == 3, "packet wire version");
+_Static_assert(sizeof(yukilinker_c_image_observer_notice) == 32 + 6 * sizeof(void*),
+               "image observer notice layout");
+_Static_assert(sizeof(yukilinker_c_image_observer_services) == 8 + 2 * sizeof(void*),
+               "image observer services layout");
 
 #if !defined(YUKILINKER_TEST_CFI)
+struct observer_state {
+  yukilinker_c_runtime* runtime;
+  yukilinker_c_image_id last_id;
+  unsigned pre_init_count;
+  unsigned pre_unmap_count;
+  unsigned retired_count;
+  int block_unmap;
+};
+
+static uint32_t test_image_observer_notify(void* context,
+                                           const yukilinker_c_image_observer_notice* notice) {
+  struct observer_state* state = (struct observer_state*)context;
+  assert(state && notice && notice->size == sizeof(*notice));
+  assert(yukilinker_c_image_observer_bind(state->runtime, NULL) == YUKILINKER_C_BUSY);
+  if (notice->event == YUKILINKER_C_OBSERVER_PRE_INIT) {
+    assert(notice->load_bias && notice->mapping_start && notice->mapping_size > 0);
+    assert(notice->program_headers && notice->program_header_count > 0);
+    yukilinker_c_image_record record = {0};
+    assert(yukilinker_c_image_query(state->runtime, notice->image, &record) == YUKILINKER_C_OK);
+    assert(record.phase == YUKILINKER_C_IMAGE_INITIALIZING);
+    state->last_id = notice->image;
+    ++state->pre_init_count;
+    return YUKILINKER_C_OK;
+  }
+  if (notice->event == YUKILINKER_C_OBSERVER_PRE_UNMAP) {
+    assert(notice->image.generation == state->last_id.generation);
+    assert(notice->mapping_start && notice->mapping_size > 0);
+    ++state->pre_unmap_count;
+    return state->block_unmap ? YUKILINKER_C_BUSY : YUKILINKER_C_OK;
+  }
+  if (notice->event == YUKILINKER_C_OBSERVER_RETIRED) {
+    assert(notice->image.generation == state->last_id.generation);
+    assert(notice->mapping_start == 0 && notice->mapping_size == 0 && notice->origin != NULL);
+    ++state->retired_count;
+  }
+  return YUKILINKER_C_OK;
+}
+
+static void check_image_observer(yukilinker_c_runtime* runtime, const char* path) {
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_IMAGE_OBSERVER));
+  yukilinker_c_image_observer_services bad = {.size = 4, .version = 1};
+  assert(yukilinker_c_image_observer_bind(runtime, &bad) == YUKILINKER_C_INVALID_HANDLE);
+  assert(yukilinker_c_image_observer_bind((yukilinker_c_runtime*)(uintptr_t)1, NULL) ==
+         YUKILINKER_C_STALE_TOKEN);
+
+  struct observer_state state = {.runtime = runtime, .block_unmap = 1};
+  yukilinker_c_image_observer_services obs = {.size = sizeof(obs),
+                                              .version = YUKILINKER_C_IMAGE_OBSERVER_VERSION,
+                                              .context = &state,
+                                              .notify = test_image_observer_notify};
+  assert(yukilinker_c_image_observer_bind(runtime, &obs) == YUKILINKER_C_OK);
+
+  yukilinker_c_open_options options = {
+      .size = sizeof(options), .backend = YUKILINKER_C_BACKEND_PRIVATE, .flags = RTLD_NOW};
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  yukilinker_c_handle handle = yukilinker_c_open_fd(runtime, fd, &options, NULL);
+  assert(close(fd) == 0 && handle.generation);
+  assert(state.pre_init_count == 1 && state.pre_unmap_count == 0 && state.retired_count == 0);
+
+  yukilinker_c_close_result held = yukilinker_c_close(runtime, handle);
+  assert(held.handle_valid && !held.info.private_mapping_unmapped);
+  assert(held.info.retention_reasons == YUKILINKER_C_RETENTION_PRIVATE_HOLD);
+  assert(state.pre_unmap_count == 1 && state.retired_count == 0);
+
+  state.block_unmap = 0;
+  yukilinker_c_close_result done = yukilinker_c_close(runtime, handle);
+  assert(!done.handle_valid && done.info.private_mapping_unmapped);
+  assert(state.pre_unmap_count == 2 && state.retired_count == 1);
+  assert(yukilinker_c_image_observer_bind(runtime, NULL) == YUKILINKER_C_OK);
+  puts("PASS C image observer pre-init and pre-unmap retention");
+}
+
 static void check_private_key_scope(yukilinker_c_runtime* runtime, const char* directory) {
   yukilinker_c_context* context = yukilinker_c_context_create(runtime, directory, NULL, NULL);
   assert(context);
@@ -99,6 +176,7 @@ __attribute__((visibility("default"))) int yukilinker_test_run(const char* direc
     assert(yukilinker_c_query(runtime, handle, &info) == YUKILINKER_C_INVALID_HANDLE);
   }
 #if !defined(YUKILINKER_TEST_CFI)
+  check_image_observer(runtime, path);
   check_private_key_scope(runtime, directory);
   options.backend = YUKILINKER_C_BACKEND_PRIVATE;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
