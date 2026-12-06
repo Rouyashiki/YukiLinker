@@ -28,6 +28,9 @@
 #include "control.hpp"
 #include "host_services.h"
 #include "relro_fixture.hpp"
+#if defined(__aarch64__) && !defined(YUKILINKER_TEST_CFI)
+#include "../src/internal/runtime_model.hpp"
+#endif
 
 #if !defined(YUKILINKER_TEST_CFI) && \
     (defined(__i386__) || defined(__x86_64__) || (defined(__riscv) && __riscv_xlen == 64))
@@ -1600,6 +1603,278 @@ void exercise_relro_mapping(yukilinker::Runtime& runtime, const char* directory,
   puts("PASS padded RELRO loading, constructors, page protection and unload");
 }
 
+#if defined(__aarch64__)
+void exercise_memtag(yukilinker::Runtime& runtime, const char* directory, const char* path) {
+  const int source = open(path, O_RDONLY | O_CLOEXEC);
+  struct stat status{};
+  assert(source >= 0 && fstat(source, &status) == 0 && status.st_size > 0);
+  const size_t bytes = static_cast<size_t>(status.st_size);
+  void* base_copy = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, source, 0);
+  assert(base_copy != MAP_FAILED && close(source) == 0);
+
+  const auto run_mutated = [&](const char* tag, auto mutate, auto verify) {
+    void* copy = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(copy != MAP_FAILED);
+    memcpy(copy, base_copy, bytes);
+    auto* ehdr = static_cast<ElfW(Ehdr)*>(copy);
+    auto* phdrs = reinterpret_cast<ElfW(Phdr)*>(static_cast<uint8_t*>(copy) + ehdr->e_phoff);
+    ElfW(Phdr)* dyn_ph = nullptr;
+    ElfW(Phdr)* rw_ph = nullptr;
+    for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdrs[i].p_type == PT_DYNAMIC) dyn_ph = &phdrs[i];
+      if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & (PF_R | PF_W)) == (PF_R | PF_W))
+        rw_ph = &phdrs[i];
+    }
+    assert(dyn_ph && rw_ph);
+    auto* dyns = reinterpret_cast<ElfW(Dyn)*>(static_cast<uint8_t*>(copy) + dyn_ph->p_offset);
+    const size_t dyn_cap = dyn_ph->p_filesz / sizeof(ElfW(Dyn));
+    size_t free_slots[3]{};
+    size_t found_slots = 0;
+    size_t null_idx = 0;
+    while (null_idx < dyn_cap && dyns[null_idx].d_tag != DT_NULL) {
+      if (found_slots < 3 &&
+          (dyns[null_idx].d_tag == DT_FLAGS || dyns[null_idx].d_tag == DT_FLAGS_1 ||
+           dyns[null_idx].d_tag == 0x6ffffff9 /* DT_RELACOUNT */))
+        free_slots[found_slots++] = null_idx;
+      ++null_idx;
+    }
+    while (found_slots < 3 && null_idx + 1 < dyn_cap) {
+      free_slots[found_slots++] = null_idx++;
+      dyns[null_idx].d_tag = DT_NULL;
+      dyns[null_idx].d_un.d_val = 0;
+    }
+    assert(found_slots >= 2);
+    mutate(static_cast<uint8_t*>(copy), rw_ph, dyn_ph, dyns, free_slots, found_slots);
+    const int fd = fixture_fd(directory, tag);
+    assert(fd >= 0 && write(fd, copy, bytes) == static_cast<ssize_t>(bytes));
+    verify(fd, rw_ph->p_vaddr);
+    assert(close(fd) == 0 && munmap(copy, bytes) == 0);
+  };
+
+  // 1. Out-of-range DT_AARCH64_MEMTAG_MODE (> 1) must be rejected as InvalidElf.
+  run_mutated(
+      "memtag-bad-mode",
+      [](uint8_t*, ElfW(Phdr)*, ElfW(Phdr)*, ElfW(Dyn) * dyns, const size_t* slots, size_t) {
+        dyns[slots[0]].d_tag = 0x70000009;
+        dyns[slots[0]].d_un.d_val = 2;
+      },
+      [&](int fd, uintptr_t) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 2. Unpaired DT_AARCH64_MEMTAG_GLOBALS without DT_AARCH64_MEMTAG_GLOBALSSZ -> InvalidElf.
+  run_mutated(
+      "memtag-unpaired",
+      [](uint8_t*, ElfW(Phdr)*, ElfW(Phdr)*, ElfW(Dyn) * dyns, const size_t* slots, size_t) {
+        dyns[slots[0]].d_tag = 0x7000000d;
+        dyns[slots[0]].d_un.d_ptr = 8;
+      },
+      [&](int fd, uintptr_t) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 3. Truncated ULEB128 descriptor stream -> InvalidElf even on non-MTE hosts.
+  run_mutated(
+      "memtag-truncated",
+      [](uint8_t* raw, ElfW(Phdr)*, ElfW(Phdr)*, ElfW(Dyn) * dyns, const size_t* slots, size_t) {
+        raw[8] = 0x80;
+        dyns[slots[0]].d_tag = 0x7000000d;
+        dyns[slots[0]].d_un.d_ptr = 8;
+        dyns[slots[1]].d_tag = 0x7000000f;
+        dyns[slots[1]].d_un.d_val = 1;
+      },
+      [&](int fd, uintptr_t) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 4. Descriptor overlapping PT_DYNAMIC metadata -> InvalidElf.
+  run_mutated(
+      "memtag-overlap-dyn",
+      [](uint8_t* raw, ElfW(Phdr)*, ElfW(Phdr) * dyn_ph, ElfW(Dyn) * dyns, const size_t* slots,
+         size_t) {
+        const uint64_t aligned_dyn = dyn_ph->p_vaddr & ~uint64_t{0xf};
+        uint64_t encoded = ((aligned_dyn >> 1) & ~uint64_t{7}) | 2U;
+        size_t len = 0;
+        do {
+          uint8_t b = static_cast<uint8_t>(encoded & 0x7fU);
+          encoded >>= 7;
+          if (encoded != 0) b |= 0x80U;
+          raw[8 + len++] = b;
+        } while (encoded != 0);
+        assert(len <= 8);
+        dyns[slots[0]].d_tag = 0x7000000d;
+        dyns[slots[0]].d_un.d_ptr = 8;
+        dyns[slots[1]].d_tag = 0x7000000f;
+        dyns[slots[1]].d_un.d_val = len;
+      },
+      [&](int fd, uintptr_t) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 5. Valid DT_AARCH64_MEMTAG_GLOBALS descriptor at appended 16B .bss granule:
+  //    - Unsupported when host lacks active MTE instructions;
+  //    - Loads, tags granule (non-zero ldg tag), and refuses RELRO sharing when host MTE is active.
+  uintptr_t appended_vaddr = 0;
+  run_mutated(
+      "memtag-valid-glob",
+      [&](uint8_t* raw, ElfW(Phdr) * rw_ph, ElfW(Phdr)*, ElfW(Dyn) * dyns, const size_t* slots,
+          size_t count) {
+        const uint64_t target = (rw_ph->p_vaddr + rw_ph->p_memsz + 15U) & ~uint64_t{0xf};
+        rw_ph->p_memsz = (target - rw_ph->p_vaddr) + 16U;
+        appended_vaddr = static_cast<uintptr_t>(target);
+        uint64_t encoded = ((target >> 1) & ~uint64_t{7}) | 1U;
+        size_t len = 0;
+        do {
+          uint8_t b = static_cast<uint8_t>(encoded & 0x7fU);
+          encoded >>= 7;
+          if (encoded != 0) b |= 0x80U;
+          raw[8 + len++] = b;
+        } while (encoded != 0);
+        assert(len <= 8);
+        dyns[slots[0]].d_tag = 0x7000000d;
+        dyns[slots[0]].d_un.d_ptr = 8;
+        dyns[slots[1]].d_tag = 0x7000000f;
+        dyns[slots[1]].d_un.d_val = len;
+        if (count >= 3) {
+          dyns[slots[2]].d_tag = 0x70000009;
+          dyns[slots[2]].d_un.d_val = 0;
+        }
+      },
+      [&](int fd, uintptr_t) {
+        const bool hw_mte = (getauxval(AT_HWCAP2) & (1UL << 18)) != 0;
+        const long ctrl =
+            hw_mte ? syscall(__NR_prctl, 56 /* PR_GET_TAGGED_ADDR_CTRL */, 0, 0, 0, 0) : -1L;
+        const bool mte_insns = hw_mte && ctrl >= 0 && (ctrl & 1L) != 0;
+        const bool mte_tagging = mte_insns && (ctrl & 6L) != 0 && ((ctrl >> 3) & 0xfffeL) != 0;
+        if (!mte_insns) {
+          const auto res = runtime.open_fd(fd);
+          assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+                 res.error.native.detail.stage == YUKILINKER_C_PROTECTION &&
+                 strcmp(res.error.native.detail.symbol, "DT_AARCH64_MEMTAG_GLOBALS") == 0);
+          return;
+        }
+        for (const bool file_backed : {false, true}) {
+          yukilinker::OpenOptions opts;
+          opts.native.file_backed = file_backed;
+          auto loaded = runtime.open_fd(fd, opts);
+          assert(loaded && loaded.value.symbol<int (*)()>("module_answer").value() == 42);
+          if (mte_tagging) {
+            const auto img = loaded.value.image();
+            assert(img);
+            const uintptr_t glob_addr = img.value.load_bias + appended_vaddr;
+            uintptr_t tagged = glob_addr;
+            asm volatile(
+                ".arch_extension memtag\n"
+                "ldg %0, [%1]\n"
+                : "+r"(tagged)
+                : "r"(glob_addr)
+                : "memory");
+            assert(((tagged >> 56) & 0xfU) != 0U);
+          }
+          assert(!loaded.value.close().handle_valid());
+        }
+        if (mte_tagging) {
+          const int relro_fd = fixture_fd(directory, "memtag-relro");
+          assert(relro_fd >= 0);
+          yukilinker_c_error_detail relro_err{};
+          {
+            yukilinker::internal::OperationGuard op_guard;
+            yukilinker::internal::g_operation_error = &relro_err;
+            const yukilinker::internal::RelroOptions relro_opts{relro_fd, true, true};
+            assert(yukilinker::internal::dlopen_memfd_offset(
+                       fd, "memtag-relro.so", false, 0, nullptr, &relro_opts, false) == nullptr);
+            yukilinker::internal::g_operation_error = nullptr;
+          }
+          assert(relro_err.code == YUKILINKER_C_UNSUPPORTED &&
+                 relro_err.stage == YUKILINKER_C_PROTECTION);
+          assert(close(relro_fd) == 0);
+        }
+      });
+
+  assert(munmap(base_copy, bytes) == 0);
+
+  // 6. Compiler-emitted MemtagABI relocations (out-of-bounds R_AARCH64_RELATIVE implicit signed
+  //    offsets, R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, DT_RELR), boundary symbol exclusion
+  //    (STT_NOTYPE / zero-size symbols stay untagged), and dlsym / dladdr / query_address.
+  const bool hw_mte = (getauxval(AT_HWCAP2) & (1UL << 18)) != 0;
+  const long ctrl =
+      hw_mte ? syscall(__NR_prctl, 56 /* PR_GET_TAGGED_ADDR_CTRL */, 0, 0, 0, 0) : -1L;
+  const bool mte_insns = hw_mte && ctrl >= 0 && (ctrl & 1L) != 0;
+  const bool mte_tagging = mte_insns && (ctrl & 6L) != 0 && ((ctrl >> 3) & 0xfffeL) != 0;
+  for (const char* variant : {"libmemtag_rela.so", "libmemtag_relr.so"}) {
+    char fixture_path[4096]{};
+    snprintf(fixture_path, sizeof(fixture_path), "%s/%s", directory, variant);
+    if (!mte_insns) {
+      const auto res = runtime.open_path(fixture_path);
+      assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+             res.error.native.detail.stage == YUKILINKER_C_PROTECTION &&
+             strcmp(res.error.native.detail.symbol, "DT_AARCH64_MEMTAG_GLOBALS") == 0);
+      continue;
+    }
+    for (const bool file_backed : {false, true}) {
+      auto scope = runtime.namespace_create();
+      assert(scope && scope.link(nullptr, YUKILINKER_C_NAMESPACE_LINK_SYSTEM,
+                                 "libc.so:libdl.so:libm.so") == yukilinker::Code::Ok);
+      yukilinker::OpenOptions opts;
+      opts.native.namespace_scope = scope.native_handle();
+      opts.native.flags = RTLD_NOW | RTLD_GLOBAL;
+      opts.native.file_backed = file_backed;
+      auto loaded = runtime.open_path(fixture_path, opts);
+      assert(loaded);
+      const auto img = loaded.value.image();
+      assert(img);
+      const auto exported = loaded.value.symbol<int*>("memtag_exported_box");
+      const auto bss_box = loaded.value.symbol<int*>("memtag_bss_box");
+      const auto stop_mtsec = loaded.value.symbol<void*>("__stop_mtsec");
+      const auto zero_object = loaded.value.symbol<void*>("memtag_zero_object");
+      const auto check = loaded.value.symbol<int (*)(Dl_info*)>("memtag_check_relocations");
+      assert(exported && bss_box && stop_mtsec && zero_object && check);
+      const auto exp_addr = reinterpret_cast<uintptr_t>(exported.value);
+      const auto bss_addr = reinterpret_cast<uintptr_t>(bss_box.value);
+      const auto stop_addr = reinterpret_cast<uintptr_t>(stop_mtsec.value);
+      const auto zero_obj_addr = reinterpret_cast<uintptr_t>(zero_object.value);
+      assert((stop_addr >> 56) == 0 && (zero_obj_addr >> 56) == 0);
+      assert((exp_addr & ((uintptr_t{1} << 56) - 1U)) == zero_obj_addr);
+      assert((bss_addr & ((uintptr_t{1} << 56) - 1U)) == stop_addr);
+      if (mte_tagging) {
+        uintptr_t ldg_addr = zero_obj_addr;
+        asm volatile(
+            ".arch_extension memtag\n"
+            "ldg %0, [%1]\n"
+            : "+r"(ldg_addr)
+            : "r"(zero_obj_addr)
+            : "memory");
+        assert(((exp_addr >> 56) & 0xfU) != 0U && exp_addr == ldg_addr);
+        assert(((bss_addr >> 56) & 0xfU) != 0U);
+      }
+      Dl_info dl_info{};
+      assert(check.value(&dl_info) == 1);
+      assert(dl_info.dli_sname && strcmp(dl_info.dli_sname, "memtag_exported_box") == 0 &&
+             dl_info.dli_saddr == exported.value);
+      const void* synthetic_tagged =
+          reinterpret_cast<const void*>(zero_obj_addr | (uintptr_t{5} << 56));
+      yukilinker_c_image_info qinfo{};
+      assert(yukilinker_c_query_address(runtime.native_handle(), exported.value, &qinfo) == 1 &&
+             qinfo.load_bias == img.value.load_bias);
+      assert(yukilinker_c_query_address(runtime.native_handle(), synthetic_tagged, &qinfo) == 1 &&
+             qinfo.load_bias == img.value.load_bias);
+      auto closed = loaded.value.close();
+      assert(closed.handle_valid() && loaded.value.forget() == yukilinker::Code::Ok);
+      assert(scope.destroy() == yukilinker::Code::Ok && !scope);
+    }
+  }
+  puts("PASS AArch64 DT_AARCH64_MEMTAG validation, tagging and RELRO protection");
+}
+#endif
+
 size_t page_size_4k(void*) { return 4096; }
 size_t page_size_32k(void*) { return 32768; }
 size_t page_size_bad_pow2(void*) { return 12288; }
@@ -2114,6 +2389,9 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
 #endif
   exercise_image_observer(runtime, path);
   exercise_relro_mapping(runtime, directory, path);
+#if defined(__aarch64__)
+  exercise_memtag(runtime, directory, path);
+#endif
   if (test_loader_page_size() == 16384) exercise_16k_page_mode(runtime, services, directory, path);
   auto context_source = runtime.context(directory);
   assert(context_source);

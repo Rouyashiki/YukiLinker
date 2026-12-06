@@ -5,6 +5,9 @@
 #include <elf.h>
 #include <link.h>
 #include <pthread.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +16,48 @@
 #include "config.hpp"
 
 namespace yukilinker::internal {
+
+static inline uintptr_t untag_address(uintptr_t address) {
+#if defined(__aarch64__)
+  return address & UINT64_C(0x00ffffffffffffff);
+#else
+  return address;
+#endif
+}
+
+class ScopedMteTco {
+ public:
+  explicit ScopedMteTco(bool active = true) {
+#if defined(__aarch64__)
+    if (active && (getauxval(AT_HWCAP2) & (1UL << 18)) != 0) {
+      uint64_t cur = 0;
+      asm volatile("mrs %0, s3_3_c4_c2_7" : "=r"(cur));
+      prev_ = cur;
+      armed_ = true;
+      if ((cur & (uint64_t{1} << 25)) == 0) {
+        const uint64_t set = cur | (uint64_t{1} << 25);
+        asm volatile("msr s3_3_c4_c2_7, %0" : : "r"(set) : "memory");
+      }
+    }
+#else
+    (void)active;
+#endif
+  }
+  ~ScopedMteTco() {
+#if defined(__aarch64__)
+    if (armed_ && (prev_ & (uint64_t{1} << 25)) == 0)
+      asm volatile("msr s3_3_c4_c2_7, %0" : : "r"(prev_) : "memory");
+#endif
+  }
+  ScopedMteTco(const ScopedMteTco&) = delete;
+  ScopedMteTco& operator=(const ScopedMteTco&) = delete;
+
+ private:
+#if defined(__aarch64__)
+  uint64_t prev_ = 0;
+  bool armed_ = false;
+#endif
+};
 
 struct ImageState;
 class RelocationTargets;
@@ -87,6 +132,12 @@ struct Lifecycle {
   bool process_exit_registered = false;
   bool hwasan_globals = false;
   bool hwasan_registered = false;
+  const uint8_t* memtag_globals = nullptr;
+  size_t memtag_globals_bytes = 0;
+  bool memtag_stack = false;
+  bool has_memtag_globals = false;
+  bool has_memtag_globalssz = false;
+  bool memtag_globals_tagged = false;
   // Its address is this image's libc DSO cookie. The image stays registered and
   // pinned until removal returns; the callback argument remains a generation.
   CleanupCall process_exit;

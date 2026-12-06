@@ -20,7 +20,7 @@ int api_query_address(const void* address, yukilinker_c_image_info* info) {
   OperationGuard operation;
   for (auto* image = g_first_image; image; image = image->next) {
     if (!accessible_image(image)) continue;
-    const auto point = reinterpret_cast<uintptr_t>(address);
+    const auto point = untag_address(reinterpret_cast<uintptr_t>(address));
     const auto bias = reinterpret_cast<uintptr_t>(image->memory.bias);
     if (point >= bias &&
         elf::segment_contains(image->memory.program_headers, image->memory.program_header_count,

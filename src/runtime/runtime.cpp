@@ -436,7 +436,7 @@ SoHandle* load_image(int memfd, const char* vma_name, bool file_backed, uint64_t
     return nullptr;
   }
   if (metadata_ready) {
-    if (!validate_hwasan_globals(image)) {
+    if (!validate_hwasan_globals(image) || !validate_memtag(image)) {
       release_failed_image(image);
       return nullptr;
     }
@@ -791,6 +791,14 @@ bool relocate_group(uint64_t first_generation, int pass) {
   return true;
 }
 
+bool prepare_group_memtag_globals(uint64_t first_generation) {
+  for (auto* image = g_first_image; image; image = image->next) {
+    if (!in_group(image, first_generation)) continue;
+    if (!prepare_memtag_globals(image)) return false;
+  }
+  return true;
+}
+
 // Pass 2 runs the resolvers, and a resolver may call into the images its image needs, so an image
 // is replayed only after every image it needs; inside a cycle the walk decides. Resolvers drop the
 // lock and an edge can be cleared meanwhile, so each edge is read only when the walk reaches it.
@@ -911,7 +919,8 @@ SoHandle* dlopen_memfd_offset(int memfd, const char* name, bool file_backed, uin
 #if defined(YUKILINKER_BOOTSTRAP)
         validate_bootstrap_core(root) &&
 #endif
-        relocate_group(first_generation, 0) && relocate_group(first_generation, 1) &&
+        relocate_group(first_generation, 0) && prepare_group_memtag_globals(first_generation) &&
+        relocate_group(first_generation, 1) &&
         (graph_ready(root, first_generation) ||
          fail(YUKILINKER_C_BUSY, YUKILINKER_C_INITIALIZATION)) &&
         validate_group_lifecycle(first_generation, true) && replay_group(root, first_generation) &&

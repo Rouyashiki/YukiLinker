@@ -258,7 +258,7 @@ static inline bool released_here(const ImageState* image) {
 
 static inline bool image_contains(const ImageState* image, const void* pointer) {
   if (!image) return false;
-  const auto address = reinterpret_cast<uintptr_t>(pointer);
+  const auto address = untag_address(reinterpret_cast<uintptr_t>(pointer));
   const auto bias = reinterpret_cast<uintptr_t>(image->memory.bias);
   return address >= bias &&
          elf::segment_contains(image->memory.program_headers, image->memory.program_header_count,

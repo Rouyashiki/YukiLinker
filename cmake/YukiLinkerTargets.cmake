@@ -57,6 +57,7 @@ set(YUKILINKER_LOADER_SOURCES
   src/host/host_services.cpp
   src/lifecycle/lifecycle.cpp
   src/lifecycle/hwasan_globals.cpp
+  src/lifecycle/memtag_globals.cpp
   src/memory/mapping.cpp
   src/relocation/relocation_engine.cpp
   src/runtime/runtime.cpp

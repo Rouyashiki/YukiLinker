@@ -38,11 +38,21 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
         return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_PROTECTION, "DT_AARCH64_PAC_PLT");
       case 0x70000009:  // DT_AARCH64_MEMTAG_MODE
       case 0x7000000b:  // DT_AARCH64_MEMTAG_HEAP
+        if (entry.d_un.d_val > 1) return false;
+        break;
       case 0x7000000c:  // DT_AARCH64_MEMTAG_STACK
+        if (entry.d_un.d_val > 1) return false;
+        image->lifecycle.memtag_stack = entry.d_un.d_val != 0;
+        break;
       case 0x7000000d:  // DT_AARCH64_MEMTAG_GLOBALS
+        image->lifecycle.memtag_globals = dynamic_pointer<uint8_t>(image, entry);
+        if (!image->lifecycle.memtag_globals) return false;
+        image->lifecycle.has_memtag_globals = true;
+        break;
       case 0x7000000f:  // DT_AARCH64_MEMTAG_GLOBALSSZ
-        // Private mappings have no MTE layout, tagging or host-process mode agreement.
-        return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_PROTECTION, "DT_AARCH64_MEMTAG");
+        image->lifecycle.memtag_globals_bytes = entry.d_un.d_val;
+        image->lifecycle.has_memtag_globalssz = true;
+        break;
 #endif
       case 0x6000000f:
       case 0x60000011:
@@ -214,6 +224,12 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
         !mapped_bytes(image, image->lifecycle.fini_array, parse->fini_array_bytes))))
     return false;
 
+  if (image->lifecycle.has_memtag_globals != image->lifecycle.has_memtag_globalssz) return false;
+  if (image->lifecycle.memtag_globals_bytes != 0 &&
+      (image->lifecycle.memtag_globals == nullptr ||
+       !mapped_bytes(image, image->lifecycle.memtag_globals,
+                     image->lifecycle.memtag_globals_bytes)))
+    return false;
   if (image->relocations.packed_bytes != 0 &&
       !mapped_bytes(image, image->relocations.packed, image->relocations.packed_bytes))
     return false;

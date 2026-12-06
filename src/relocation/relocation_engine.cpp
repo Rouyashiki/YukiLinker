@@ -36,16 +36,18 @@ uintptr_t invoke_ifunc(ImageState* image, uintptr_t resolver) {
 static SymbolResolution defined_symbol_value(ImageState* image, const ElfW(Sym) & symbol) {
   if (symbol.st_shndx == SHN_UNDEF) return {};
   uintptr_t address;
+  const auto type = ELF64_ST_TYPE(symbol.st_info);
   if (symbol.st_shndx == SHN_ABS) {
     address = symbol.st_value;
   } else {
     auto* pointer = runtime_pointer<uint8_t>(image, symbol.st_value);
     if (pointer != nullptr) {
       address = reinterpret_cast<uintptr_t>(pointer);
+      if (type == STT_OBJECT && symbol.st_size != 0)
+        address = apply_memtag_global_tag(image, address, address);
     } else {
       // A function may live in a legal execute-only segment. The metadata
       // reader needs PF_R; materializing a function address does not read it.
-      const auto type = ELF64_ST_TYPE(symbol.st_info);
       if ((type != STT_FUNC && type != STT_GNU_IFUNC) ||
           __builtin_add_overflow(reinterpret_cast<uintptr_t>(image->memory.bias),
                                  static_cast<uintptr_t>(symbol.st_value), &address) ||
@@ -53,7 +55,7 @@ static SymbolResolution defined_symbol_value(ImageState* image, const ElfW(Sym) 
         return {};
     }
   }
-  if (ELF64_ST_TYPE(symbol.st_info) == STT_GNU_IFUNC) {
+  if (type == STT_GNU_IFUNC) {
     if (!executable_pointer(image, address)) return {};
     image->executed = true;
     if (g_operation_error) g_operation_error->execution_started = 1;
@@ -529,13 +531,15 @@ void* relocation_destination(ImageState* image, ElfW(Addr) offset,
   return address_space_contains(image->memory, pointer, width) ? pointer : nullptr;
 }
 
-ElfW(Addr) load_word(const void* slot) {
+ElfW(Addr) load_word(const ImageState* image, const void* slot) {
+  ScopedMteTco tco(image && image->lifecycle.memtag_globals_tagged);
   ElfW(Addr) value;
   memcpy(&value, slot, sizeof(value));
   return value;
 }
 
-void store_word(void* slot, uintptr_t value) {
+void store_word(const ImageState* image, void* slot, uintptr_t value) {
+  ScopedMteTco tco(image && image->lifecycle.memtag_globals_tagged);
   const auto word = static_cast<ElfW(Addr)>(value);
   memcpy(slot, &word, sizeof(word));
 }
@@ -557,15 +561,17 @@ uint32_t relocation_symbol(const ElfRelocation& relocation) {
 #endif  // #if defined(__LP64__)
 }
 
-ElfW(Sxword) relocation_addend(const ElfRelocation& relocation, const void* destination) {
+ElfW(Sxword) relocation_addend(const ImageState* image, const ElfRelocation& relocation,
+                               const void* destination) {
 #if defined(__LP64__)
+  (void)image;
   (void)destination;
   return relocation.r_addend;
 #else
   // The word in place, as the system linker reads it: its bits, which apply_addend adds in the
   // address width. A TLS offset reads it as a signed value, but only within its block.
   (void)relocation;
-  return static_cast<ElfW(Sword)>(load_word(destination));
+  return static_cast<ElfW(Sword)>(load_word(image, destination));
 #endif  // #if defined(__LP64__)
 }
 
@@ -689,11 +695,17 @@ bool record_native_emutls_accessor(ImageState* image, uintptr_t address) {
 #endif
 
 // RELA GLOB_DAT/JUMP_SLOT take the explicit addend. Bionic ignores the GOT contents for REL.
-void write_symbol_value(uint32_t type, void* destination, uintptr_t address, ElfW(Sxword) addend) {
+void write_symbol_value(const ImageState* image, uint32_t type, void* destination,
+                        uintptr_t address, ElfW(Sxword) addend) {
 #if !defined(__LP64__)
   if (type == arch::kGlobDat || type == arch::kJumpSlot) addend = 0;
 #endif
   uintptr_t value = apply_addend(address, addend);
+#if defined(__aarch64__)
+  if ((address >> 56) != 0)
+    value = (address & ~UINT64_C(0x00ffffffffffffff)) |
+            (apply_addend(untag_address(address), addend) & UINT64_C(0x00ffffffffffffff));
+#endif
   if (pc_relative(type)) value -= reinterpret_cast<uintptr_t>(destination);
 #if defined(__x86_64__)
   // Bionic stores the low 32 bits for both types, including an unaligned data member.
@@ -703,7 +715,7 @@ void write_symbol_value(uint32_t type, void* destination, uintptr_t address, Elf
     return;
   }
 #endif
-  store_word(destination, value);
+  store_word(image, destination, value);
 }
 
 bool defer_relocation(ImageState* image, const DeferredRelocation& entry) {
@@ -747,7 +759,8 @@ bool replay_deferred_relocations(ImageState* image) {
       if (!executable_pointer(image, resolver)) return false;
       image->executed = true;
       if (g_operation_error) g_operation_error->execution_started = 1;
-      store_word(destination, invoke_ifunc(image, resolver));
+      const uintptr_t resolved = invoke_ifunc(image, resolver);
+      store_word(image, destination, resolved);
       continue;
     }
     if (!provider_retained(image, entry.provider)) return false;
@@ -758,7 +771,7 @@ bool replay_deferred_relocations(ImageState* image) {
         !record_native_emutls_accessor(image, resolution.address))
       return false;
 #endif
-    write_symbol_value(entry.type, destination, resolution.address, entry.addend);
+    write_symbol_value(image, entry.type, destination, resolution.address, entry.addend);
   }
   return true;
 }
@@ -810,7 +823,7 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
     return fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_RELOCATIONS, nullptr, nullptr,
                 relocation.r_offset, type);
   if (!record_relocation_target(image, relocation.r_offset, width, type)) return false;
-  const ElfW(Sxword) addend = relocation_addend(relocation, destination);
+  const ElfW(Sxword) addend = relocation_addend(image, relocation, destination);
   if (g_relocation_pass == -1) {
     if (tls) image->relocations.tls = true;
     const auto* symbol = symbol_at(image, symbol_index);
@@ -913,14 +926,21 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
     if (symbol_index && !target.found && pc_relative(type))
       symbol.address = reinterpret_cast<uintptr_t>(destination);
 #endif
-    write_symbol_value(type, destination, symbol.address, addend);
+    write_symbol_value(image, type, destination, symbol.address, addend);
     return true;
   }
   switch (type) {
-    case arch::kRelative:
-      store_word(destination,
-                 apply_addend(reinterpret_cast<uintptr_t>(image->memory.bias), addend));
+    case arch::kRelative: {
+      uintptr_t value = apply_addend(reinterpret_cast<uintptr_t>(image->memory.bias), addend);
+#if defined(__aarch64__)
+      if (image->lifecycle.memtag_globals_tagged) {
+        const auto implicit_off = static_cast<ElfW(Sxword)>(load_word(image, destination));
+        value = apply_memtag_global_tag(image, apply_addend(value, implicit_off), value);
+      }
+#endif
+      store_word(image, destination, value);
       return true;
+    }
 #if YUKILINKER_FULL
 #if defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
     case arch::kTlsDesc: {
@@ -930,8 +950,8 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
       image->binds_core_wrapper = true;
       void* argument = static_cast<uint8_t*>(destination) + sizeof(uintptr_t);
       if (reference.unresolved_weak) {
-        store_word(destination, reinterpret_cast<uintptr_t>(&yuki_tlsdesc_weak_entry));
-        store_word(argument, reference.byte_offset);
+        store_word(image, destination, reinterpret_cast<uintptr_t>(&yuki_tlsdesc_weak_entry));
+        store_word(image, argument, reference.byte_offset);
         return true;
       }
 #if defined(__riscv) && __riscv_xlen == 64
@@ -947,15 +967,15 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
       cookie->module = reference.module_id;
       cookie->offset = reference.byte_offset;
       cookie->generation = reference.generation;
-      store_word(destination, reinterpret_cast<uintptr_t>(&yuki_tlsdesc_dynamic_entry));
-      store_word(argument, reinterpret_cast<uintptr_t>(cookie));
+      store_word(image, destination, reinterpret_cast<uintptr_t>(&yuki_tlsdesc_dynamic_entry));
+      store_word(image, argument, reinterpret_cast<uintptr_t>(cookie));
       return true;
     }
 #endif
     case arch::kDtpMod: {
       TlsReference reference;
       if (!resolve_tls_reference(image, symbol_index, 0, &reference)) return false;
-      store_word(destination, reference.unresolved_weak ? 0 : reference.module_id);
+      store_word(image, destination, reference.unresolved_weak ? 0 : reference.module_id);
       return true;
     }
     case arch::kDtpOff:
@@ -969,7 +989,7 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
                     relocation.r_offset, type);
       // DTPREL encodes S + A - DTV bias even when an unresolved weak symbol supplies S = 0.
       const uintptr_t bias = type == arch::kDtpOff ? arch::kTlsDtvOffset : 0;
-      store_word(destination, reference.byte_offset - bias);
+      store_word(image, destination, reference.byte_offset - bias);
       return true;
     }
 #endif
@@ -995,8 +1015,11 @@ bool patch_relative_word(ImageState* image, ElfW(Addr) offset) {
     return fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_RELOCATIONS, nullptr, nullptr, offset,
                 arch::kRelative);
   if (!record_relocation_target(image, offset, sizeof(ElfW(Addr)), arch::kRelative)) return false;
-  if (g_relocation_pass == 1)
-    store_word(word, load_word(word) + reinterpret_cast<uintptr_t>(image->memory.bias));
+  if (g_relocation_pass == 1) {
+    const uintptr_t untagged =
+        load_word(image, word) + reinterpret_cast<uintptr_t>(image->memory.bias);
+    store_word(image, word, apply_memtag_global_tag(image, untagged, untagged));
+  }
   return true;
 }
 

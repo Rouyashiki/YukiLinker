@@ -563,8 +563,9 @@ extern "C" void* yuki_tls_get_addr(TlsIndex* index) {
 
 namespace {
 bool emutls_template(ImageState* owner, const EmutlsControl* control, TlsTemplate* object) {
-  const auto offset =
-      reinterpret_cast<uintptr_t>(control) - reinterpret_cast<uintptr_t>(owner->memory.bias);
+  ScopedMteTco tco(owner->lifecycle.memtag_globals_tagged);
+  const auto offset = untag_address(reinterpret_cast<uintptr_t>(control)) -
+                      reinterpret_cast<uintptr_t>(owner->memory.bias);
   if (!runtime_pointer<EmutlsControl>(owner, offset) ||
       __atomic_load_n(&control->index, __ATOMIC_ACQUIRE) != 0 ||
       (control->alignment && !is_power_of_two(control->alignment)))
@@ -575,7 +576,7 @@ bool emutls_template(ImageState* owner, const EmutlsControl* control, TlsTemplat
     auto* source = caller_image(const_cast<void*>(control->initial));
     if (!source || source->releasing ||
         !runtime_pointer<uint8_t>(source,
-                                  reinterpret_cast<uintptr_t>(control->initial) -
+                                  untag_address(reinterpret_cast<uintptr_t>(control->initial)) -
                                       reinterpret_cast<uintptr_t>(source->memory.bias),
                                   control->size))
       return false;
@@ -643,17 +644,18 @@ bool validate_emutls_controls(ImageState* image) {
 
 namespace {
 size_t emutls_hash(const EmutlsControl* control) {
-  const auto word = reinterpret_cast<uintptr_t>(control) / alignof(EmutlsControl);
+  const auto word = untag_address(reinterpret_cast<uintptr_t>(control)) / alignof(EmutlsControl);
   return word ^ (word >> 5) ^ (word >> 11);
 }
 
 // Half-full at most. Return the block and, for insertion, the matching or first unused slot.
 EmutlsBlock* find_emutls_block(EmutlsTable* table, const EmutlsControl* control, size_t* slot) {
   if (!table) return nullptr;
+  const uintptr_t key = untag_address(reinterpret_cast<uintptr_t>(control));
   const size_t mask = table->capacity - 1;
   for (size_t i = emutls_hash(control) & mask;; i = (i + 1) & mask) {
     auto* block = __atomic_load_n(&table->slots()[i], __ATOMIC_ACQUIRE);
-    if (!block || block->control == control) {
+    if (!block || untag_address(reinterpret_cast<uintptr_t>(block->control)) == key) {
       if (slot) *slot = i;
       return block;
     }
@@ -967,9 +969,7 @@ struct SpillExitWatch {
 };
 SpillExitWatch* spill_exit_watches;
 
-uintptr_t watch_tag(const SpillExitWatch* watch) {
-  return reinterpret_cast<uintptr_t>(watch) | 1;
-}
+uintptr_t watch_tag(const SpillExitWatch* watch) { return reinterpret_cast<uintptr_t>(watch) | 1; }
 
 uintptr_t spill_thread_pointer(uintptr_t value) {
   return (value & 1) ? reinterpret_cast<const SpillExitWatch*>(value & ~uintptr_t{1})->thread
@@ -1072,12 +1072,11 @@ bool prepare_spill_key() {
   const auto tp = current_thread_pointer();
   const int saved_probe_errno = errno;
   uintptr_t thread = 0, keys = 0;
-  bool compatible =
-      tp % alignof(uintptr_t) == 0 &&
-      probe_key_word(tp + YUKI_BIONIC_PTHREAD_FROM_TP, 0, false) &&
-      probe_key_word(tp + YUKI_BIONIC_PTHREAD_FROM_TP + 4, 0, false) &&
-      probe_key_word(tp + YUKI_BIONIC_KEY_DATA_FROM_TP, 0, false) &&
-      probe_key_word(tp + YUKI_BIONIC_KEY_DATA_FROM_TP + 4, 0, false);
+  bool compatible = tp % alignof(uintptr_t) == 0 &&
+                    probe_key_word(tp + YUKI_BIONIC_PTHREAD_FROM_TP, 0, false) &&
+                    probe_key_word(tp + YUKI_BIONIC_PTHREAD_FROM_TP + 4, 0, false) &&
+                    probe_key_word(tp + YUKI_BIONIC_KEY_DATA_FROM_TP, 0, false) &&
+                    probe_key_word(tp + YUKI_BIONIC_KEY_DATA_FROM_TP + 4, 0, false);
   errno = saved_probe_errno;
   if (compatible) {
     memcpy(&thread, reinterpret_cast<void*>(tp + YUKI_BIONIC_PTHREAD_FROM_TP), sizeof(thread));
@@ -1320,8 +1319,7 @@ void unlock_riscv_tlsdesc_spills_after_fork(bool child, pid_t parent_tid) {
           uintptr_t keep = (current & ~uintptr_t{YUKI_RVV_PIN_MASK}) |
                            (pinned && i == tid / YUKI_RVV_PIN_GROUP ? mask : 0);
           if (current != keep) {
-            if ((keep | uintptr_t{YUKI_RVV_PIN_MASK}) != UINTPTR_MAX)
-              keep += YUKI_RVV_PIN_EPOCH;
+            if ((keep | uintptr_t{YUKI_RVV_PIN_MASK}) != UINTPTR_MAX) keep += YUKI_RVV_PIN_EPOCH;
             __atomic_store_n(&yuki_riscv_spill_pins[i], keep, __ATOMIC_RELEASE);
           }
         }
@@ -1354,8 +1352,8 @@ static bool spill_pin_live(uintptr_t owner, pid_t self, pid_t pid) {
         const auto bit = bits & -bits;
         const auto tid = static_cast<pid_t>(YUKI_RVV_PIN_GROUP * i + __builtin_ctzl(bit));
         bits &= ~bit;
-        if (owner ? spill_thread_pointer(__atomic_load_n(&yuki_riscv_spill_threads[tid],
-                                                        __ATOMIC_ACQUIRE)) != owner
+        if (owner ? spill_thread_pointer(
+                        __atomic_load_n(&yuki_riscv_spill_threads[tid], __ATOMIC_ACQUIRE)) != owner
                   : tid == self)
           continue;
         if (tid == self || syscall(SYS_tgkill, pid, tid, 0) != -1 || errno != ESRCH) return true;

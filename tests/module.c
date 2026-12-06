@@ -30,6 +30,63 @@ int fixture_key_bindings(void) {
   return pthread_key_delete == fixture_key_provider() && !pthread_key_create &&
          !pthread_setspecific;
 }
+#elif defined(MEMTAG_FIXTURE)
+__attribute__((visibility("default"), aligned(16))) int memtag_exported_box[4] = {10, 20, 30, 40};
+__attribute__((visibility("hidden"), aligned(16), used)) int memtag_local_box[4] = {1, 2, 3, 4};
+static int* volatile memtag_rel_inbounds = &memtag_local_box[2];
+static int* volatile memtag_rel_after_slot = &memtag_local_box[4];
+__attribute__((visibility("default"))) int* volatile memtag_abs_ref = &memtag_exported_box[1];
+__attribute__((visibility("default"), section("mtsec"), aligned(16),
+               used)) int memtag_sec_item[4] = {77, 78, 79, 80};
+__attribute__((visibility("default"), aligned(16))) int memtag_bss_box[4];
+extern char __start_mtsec[] __attribute__((visibility("default")));
+extern char __stop_mtsec[] __attribute__((visibility("default")));
+extern int* memtag_rel_before_slot __attribute__((visibility("hidden")));
+__asm__(
+    ".globl memtag_zero_object\n"
+    "memtag_zero_object = memtag_exported_box\n"
+    ".type memtag_zero_object, %object\n"
+    ".size memtag_zero_object, 0\n"
+    ".data\n"
+    ".p2align 3\n"
+    "memtag_rel_before_slot:\n"
+    ".reloc ., R_AARCH64_ABS64, memtag_local_box - 16\n"
+    ".quad 0\n"
+    ".previous\n");
+__attribute__((visibility("default"))) int* memtag_glob_dat_addr(void) {
+  return memtag_exported_box;
+}
+__attribute__((visibility("default"))) int memtag_check_relocations(Dl_info* out_info) {
+  int* local_base = memtag_rel_inbounds - 2;
+  int* volatile before_ptr = memtag_rel_before_slot;
+  int* volatile after_ptr = memtag_rel_after_slot;
+  if (local_base[0] != 1 || local_base[3] != 4) return 0;
+  if ((uintptr_t)after_ptr - (uintptr_t)local_base != 4 * sizeof(int)) return 0;
+  if ((uintptr_t)local_base - (uintptr_t)before_ptr != 4 * sizeof(int)) return 0;
+  int* exp_got = memtag_glob_dat_addr();
+  if (!exp_got || exp_got[0] != 10 || exp_got[3] != 40) return 0;
+  if ((uintptr_t)memtag_abs_ref - (uintptr_t)exp_got != sizeof(int) || *memtag_abs_ref != 20)
+    return 0;
+  if ((size_t)(__stop_mtsec - __start_mtsec) != sizeof(memtag_sec_item)) return 0;
+  if (memtag_sec_item[0] != 77 || memtag_sec_item[3] != 80) return 0;
+  void* sym_exp = dlsym(RTLD_DEFAULT, "memtag_exported_box");
+  void* sym_bss = dlsym(RTLD_DEFAULT, "memtag_bss_box");
+  void* sym_zero_obj = dlsym(RTLD_DEFAULT, "memtag_zero_object");
+  void* sym_stop = dlsym(RTLD_DEFAULT, "__stop_mtsec");
+  if (sym_exp != (void*)exp_got || !sym_bss) return 0;
+  ((int*)sym_bss)[0] = 91;
+  if (memtag_bss_box[0] != 91) return 0;
+  if (((uintptr_t)sym_zero_obj >> 56) != 0 || ((uintptr_t)sym_stop >> 56) != 0) return 0;
+  if (((uintptr_t)sym_zero_obj & ((UINT64_C(1) << 56) - 1)) !=
+      ((uintptr_t)exp_got & ((UINT64_C(1) << 56) - 1)))
+    return 0;
+  if (((uintptr_t)sym_stop & ((UINT64_C(1) << 56) - 1)) !=
+      ((uintptr_t)sym_bss & ((UINT64_C(1) << 56) - 1)))
+    return 0;
+  if (!out_info || dladdr(&exp_got[2], out_info) == 0) return 0;
+  if (!out_info->dli_sname || out_info->dli_saddr != (void*)exp_got) return 0;
+  return 1;
+}
 #elif defined(EMUTLS_OBSERVER)
 // This caller imports an ordinary function but has no emutls relocations of its own.
 extern int* emutls_slot(void);

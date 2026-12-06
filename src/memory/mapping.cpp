@@ -314,7 +314,28 @@ bool relro_range(const ImageState* image, const ElfW(Phdr) & header, uintptr_t* 
          address_space_contains(image->memory, reinterpret_cast<void*>(*start), *end - *start);
 }
 
+namespace {
+
+bool writable_segment_contains_pages(const AddressSpace& memory, uintptr_t start, uintptr_t end) {
+  const uintptr_t bias = reinterpret_cast<uintptr_t>(memory.bias);
+  for (size_t i = 0; i < memory.program_header_count; ++i) {
+    const ElfW(Phdr) & ph = memory.program_headers[i];
+    if (ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & (PF_R | PF_W)) != (PF_R | PF_W))
+      continue;
+    const uintptr_t seg_page = page_floor(ph.p_vaddr);
+    uintptr_t seg_len = 0;
+    if (!page_ceil((ph.p_vaddr - seg_page) + ph.p_memsz, &seg_len)) continue;
+    const uintptr_t seg_start = bias + seg_page;
+    const uintptr_t seg_end = seg_start + seg_len;
+    if (start >= seg_start && end <= seg_end) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool protect_relro(ImageState* image) {
+  constexpr int kProtMte = 0x20;
   for (size_t i = 0; i < image->memory.program_header_count; ++i) {
     const ElfW(Phdr) & ph = image->memory.program_headers[i];
     if (ph.p_type != PT_GNU_RELRO || ph.p_memsz == 0) continue;
@@ -323,14 +344,36 @@ bool protect_relro(ImageState* image) {
     if (!relro_range(image, ph, &start, &end))
       return fail_no_errno(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_PROTECTION,
                            program_header_file_offset(image->memory, i));
-    if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ) != 0)
-      return fail_protection();
+    if (!image->lifecycle.memtag_globals_tagged) {
+      if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ) != 0)
+        return fail_protection();
+      continue;
+    }
+    if (writable_segment_contains_pages(image->memory, start, end)) {
+      if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | kProtMte) != 0)
+        return fail_protection();
+      continue;
+    }
+    const size_t page_size = loader_page_size();
+    for (uintptr_t page = start; page < end; page += page_size) {
+      const int prot =
+          PROT_READ |
+          (writable_segment_contains_pages(image->memory, page, page + page_size) ? kProtMte : 0);
+      if (mprotect(reinterpret_cast<void*>(page), page_size, prot) != 0) return fail_protection();
+    }
   }
   image->memory.relro_protected = true;
   return true;
 }
 
 bool share_relro(ImageState* image, const RelroOptions& options) {
+  if (image->lifecycle.memtag_globals_tagged) {
+    for (size_t i = 0; i < image->memory.program_header_count; ++i) {
+      const ElfW(Phdr) & ph = image->memory.program_headers[i];
+      if (ph.p_type == PT_GNU_RELRO && ph.p_memsz != 0)
+        return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_PROTECTION, "DT_AARCH64_MEMTAG_GLOBALS");
+    }
+  }
   image->memory.relro_flags =
       (options.write ? YUKILINKER_C_MAPPING_WRITE_RELRO : 0) | YUKILINKER_C_MAPPING_USE_RELRO;
   const size_t page_size = loader_page_size();

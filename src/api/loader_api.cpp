@@ -1632,15 +1632,19 @@ int module_dladdr(const void* address, Dl_info* info) {
   // As Bionic's find_symbol_by_address: the first symbol that contains the address. With a GNU
   // table only the hashed symbols count; linkers sort them by bucket, so index order is Bionic's.
   const auto bias = reinterpret_cast<uintptr_t>(image->memory.bias);
-  const uintptr_t offset = reinterpret_cast<uintptr_t>(address) - bias;
+  const uintptr_t offset = untag_address(reinterpret_cast<uintptr_t>(address)) - bias;
   const auto& symbols = image->symbols;
   for (size_t i = symbols.gnu_hash ? symbols.gnu_hash[1] : 0; i < symbols.count; ++i) {
     const auto& symbol = symbols.entries[i];
-    if (symbol.st_shndx == SHN_UNDEF || ELF64_ST_TYPE(symbol.st_info) == STT_TLS ||
-        offset < symbol.st_value || offset - symbol.st_value >= symbol.st_size)
+    const auto type = ELF64_ST_TYPE(symbol.st_info);
+    if (symbol.st_shndx == SHN_UNDEF || type == STT_TLS || offset < symbol.st_value ||
+        offset - symbol.st_value >= symbol.st_size)
       continue;
     info->dli_sname = symbols.strings + symbol.st_name;
-    info->dli_saddr = reinterpret_cast<void*>(bias + symbol.st_value);
+    uintptr_t saddr = bias + symbol.st_value;
+    if (symbol.st_shndx != SHN_ABS && type == STT_OBJECT && symbol.st_size != 0)
+      saddr = apply_memtag_global_tag(image, saddr, saddr);
+    info->dli_saddr = reinterpret_cast<void*>(saddr);
     break;
   }
   return 1;

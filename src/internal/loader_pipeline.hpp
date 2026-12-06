@@ -93,6 +93,10 @@ bool relocate_image(ImageState* image);
 bool validate_hwasan_globals(ImageState* image);
 bool register_hwasan_globals(ImageState* image);
 void unregister_hwasan_globals(ImageState* image);
+bool validate_memtag(ImageState* image);
+bool prepare_memtag_globals(ImageState* image);
+uintptr_t apply_memtag_global_tag(const ImageState* provider, uintptr_t probe_address,
+                                  uintptr_t untagged_address);
 void discard_deferred_relocations(ImageState* image);
 void* module_api_symbol(const char* name);
 int module_thread_atexit(void (*function)(void*), void* argument, void* dso);
