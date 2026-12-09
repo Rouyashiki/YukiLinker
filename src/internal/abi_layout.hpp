@@ -433,6 +433,8 @@ static_assert(sizeof(yukilinker_c_close_result) == 1152);
 static_assert(offsetof(yukilinker_c_close_result, handle_valid) == 1144);
 static_assert(sizeof(yukilinker_c_runtime_stats) == 120);
 
+static_assert(YUKILINKER_C_FEATURE_IMAGE_OBSERVER == 32 &&
+              YUKILINKER_C_FEATURE_DEFERRED_INIT == 33);
 static_assert(YUKILINKER_C_IMAGE_OBSERVER_VERSION == 1U);
 static_assert(YUKILINKER_C_OBSERVER_PRE_INIT == 1 && YUKILINKER_C_OBSERVER_PRE_UNMAP == 2 &&
               YUKILINKER_C_OBSERVER_RETIRED == 3);

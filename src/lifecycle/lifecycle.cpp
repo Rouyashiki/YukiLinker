@@ -82,7 +82,7 @@ ImageState* find_exit_owner(void* dso) {
   if (dso != nullptr) {
     registry_lock();
     for (ImageState* image = g_first_image; image != nullptr; image = image->next) {
-      if (image_contains(image, dso)) {
+      if (!image->premapped && image_contains(image, dso)) {
         registry_unlock();
         return image;
       }

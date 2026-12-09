@@ -12,7 +12,8 @@ extern "C" uint32_t yukilinker_c_abi_version(void) { return YUKILINKER_C_ABI_VER
 extern "C" uint32_t yukilinker_c_has_feature(uint32_t feature) {
   return (feature >= YUKILINKER_C_FEATURE_PACKED_RELOCS &&
           feature <= YUKILINKER_C_FEATURE_CONTROLLED_FORK) ||
-         feature == YUKILINKER_C_FEATURE_IMAGE_OBSERVER;
+         feature == YUKILINKER_C_FEATURE_IMAGE_OBSERVER ||
+         feature == YUKILINKER_C_FEATURE_DEFERRED_INIT;
 }
 
 extern "C" yukilinker_c_runtime* yukilinker_c_runtime_create(
@@ -124,6 +125,17 @@ extern "C" yukilinker_c_handle yukilinker_c_open_fd(yukilinker_c_runtime* runtim
                                                     const yukilinker_c_open_options* options,
                                                     yukilinker_c_error* error) {
   return module_open_fd(runtime, fd, options, error);
+}
+
+extern "C" yukilinker_c_handle yukilinker_c_premap_fd(yukilinker_c_runtime* runtime, int fd,
+                                                      const yukilinker_c_open_options* options,
+                                                      yukilinker_c_error* error) {
+  return module_premap_fd(runtime, fd, options, error);
+}
+
+extern "C" uint32_t yukilinker_c_activate(yukilinker_c_runtime* runtime, yukilinker_c_handle handle,
+                                          yukilinker_c_error* error) {
+  return module_activate(runtime, handle, error);
 }
 
 extern "C" yukilinker_c_lookup_result yukilinker_c_lookup(yukilinker_c_runtime* runtime,

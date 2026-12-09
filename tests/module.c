@@ -120,6 +120,36 @@ __attribute__((visibility("default"))) int emutls_passive_key(void) {
   const int matched = pthread_getspecific(key) == &value;
   return pthread_setspecific(key, NULL) == 0 && matched;
 }
+#elif defined(PREMAP_TRACK_FIXTURE)
+static int local_ctors;
+static volatile int* shared_counts(void) {
+  const char* raw = getenv("YUKILINKER_TEST_PREMAP_COUNTS");
+  return raw ? (volatile int*)(uintptr_t)strtoull(raw, NULL, 16) : NULL;
+}
+__attribute__((constructor)) static void premap_track_ctor(void) {
+  ++local_ctors;
+  volatile int* counts = shared_counts();
+  if (counts) __atomic_add_fetch(&counts[0], 1, __ATOMIC_SEQ_CST);
+}
+__attribute__((destructor)) static void premap_track_dtor(void) {
+  volatile int* counts = shared_counts();
+  if (counts) __atomic_add_fetch(&counts[1], 1, __ATOMIC_SEQ_CST);
+}
+__attribute__((visibility("default"))) int premap_track_answer(void) { return 100 + local_ctors; }
+#elif defined(PREMAP_IFUNC_FIXTURE)
+typedef int (*premap_fn)(void);
+static int premap_impl(void) { return 55; }
+premap_fn premap_resolver(void) {
+  const char* raw = getenv("YUKILINKER_TEST_PREMAP_COUNTS");
+  if (raw) {
+    volatile int* counts = (volatile int*)(uintptr_t)strtoull(raw, NULL, 16);
+    if (counts) __atomic_add_fetch(&counts[2], 1, __ATOMIC_SEQ_CST);
+  }
+  return premap_impl;
+}
+__attribute__((visibility("default"))) int premap_ifunc_entry(void)
+    __attribute__((ifunc("premap_resolver")));
+__attribute__((visibility("default"))) premap_fn premap_ifunc_slot = premap_ifunc_entry;
 #else
 static int value;
 __attribute__((constructor)) static void initialize(void) {

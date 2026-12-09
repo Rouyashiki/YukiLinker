@@ -18,6 +18,7 @@ typedef struct LoadOptions {
   const char* origin;
   void* context;
   uint32_t force_load;
+  uint32_t defer_init;
 } LoadOptions;
 
 typedef struct LookupValue {

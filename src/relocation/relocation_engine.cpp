@@ -56,7 +56,8 @@ static SymbolResolution defined_symbol_value(ImageState* image, const ElfW(Sym) 
     }
   }
   if (type == STT_GNU_IFUNC) {
-    if (!executable_pointer(image, address)) return {};
+    if ((g_open_options && g_open_options->defer_init) || !executable_pointer(image, address))
+      return {};
     image->executed = true;
     if (g_operation_error) g_operation_error->execution_started = 1;
     address = invoke_ifunc(image, address);
@@ -222,6 +223,7 @@ SymbolTarget search_scope(ImageState* root, const char* name, const char* versio
     return symbol ? SymbolTarget{candidate, symbol, nullptr, true} : SymbolTarget{};
   };
   const auto in_global_scope = [globals](const ImageState* candidate) {
+    if (candidate->premapped) return false;
     return globals == GlobalLookup::Relocation
                ? candidate->global_group
                : globals == GlobalLookup::Dynamic && (candidate->flags & RTLD_GLOBAL);
@@ -748,6 +750,8 @@ bool provider_retained(const ImageState* consumer, const ImageState* provider) {
 // drop the lock, and the scope it sees can change between passes.
 bool replay_deferred_relocations(ImageState* image) {
   const auto& set = image->relocations;
+  if (set.deferred_count != 0 && g_open_options && g_open_options->defer_init)
+    return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS);
   for (size_t i = 0; i < set.deferred_count; ++i) {
     const DeferredRelocation entry = set.deferred[i];
     void* destination = relocation_destination(image, entry.offset, relocation_width(entry.type));
@@ -900,10 +904,21 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
     }
   }
   // Pass 1 writes everything that runs no code and records the rest for pass 2.
-  if (indirect)
+  if (indirect) {
+    if (g_open_options && g_open_options->defer_init)
+      return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, nullptr, nullptr,
+                  relocation.r_offset, type);
     return defer_relocation(image, {relocation.r_offset, addend, nullptr, nullptr, type});
+  }
   if (symbol_value_type(type) && target.symbol &&
       ELF64_ST_TYPE(target.symbol->st_info) == STT_GNU_IFUNC) {
+    if (g_open_options && g_open_options->defer_init) {
+      const auto* import = symbol_at(image, symbol_index);
+      return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS,
+                  import ? string_at(image, import->st_name) : nullptr,
+                  import ? symbol_version(image, symbol_index, true) : nullptr, relocation.r_offset,
+                  type);
+    }
 #if YUKILINKER_FULL
     if (native_emutls_accessor(image, target.image, *target.symbol))
       image->deferred_emutls_accessor = true;

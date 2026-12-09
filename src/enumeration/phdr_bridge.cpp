@@ -68,6 +68,7 @@ int forward_system_image(struct dl_phdr_info* info, size_t size, void* opaque) {
 // releasing marks the image whose unmap is in progress, including for a signal on this thread.
 bool bridge_visible(const ImageState* image, const ImageState* caller) {
   if (caller && image->context != caller->context) return false;
+  if (image->premapped) return false;
   if (accessible_image(image)) return true;
   if (image->phase != Phase::Closing || image->releasing) return false;
   return (g_collecting && pthread_equal(g_collecting_thread, pthread_self())) ||
@@ -150,6 +151,10 @@ int module_dl_iterate_phdr_for(ImageState* caller, PrivateDlIterateCallback call
 uintptr_t module_dl_unwind_find_exidx(uintptr_t pc, int* pcount) {
   OperationGuard operation;
   if (auto* image = caller_image(reinterpret_cast<void*>(pc))) {
+    if (image->premapped) {
+      if (pcount) *pcount = 0;
+      return 0;
+    }
     // Bionic's do_dl_unwind_find_exidx: the containing image's PT_ARM_EXIDX, or none.
     const auto* headers = image->memory.program_headers;
     for (size_t i = 0; i < image->memory.program_header_count; ++i) {

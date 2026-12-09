@@ -155,6 +155,9 @@ __attribute__((always_inline)) inline void info(const Slot& slot,
   output->capabilities = YUKILINKER_C_PRIVATE_NAMESPACE | YUKILINKER_C_PRIVATE_TLS;
   output->private_image = slot.image;
   if (auto* image = private_image(slot)) {
+    if (output->state == YUKILINKER_C_HANDLE_OPENING && !slot.pending &&
+        image->phase == Phase::Ready)
+      output->state = YUKILINKER_C_HANDLE_READY;
     output->private_nodelete_reasons = image->nodelete_reasons;
     output->private_mapping_unmapped = image->mapping_released;
   } else if (slot.image.generation)
@@ -289,7 +292,7 @@ bool valid_options(const yukilinker_c_open_options* options) {
          !options->namespace_scope;
 }
 
-yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd,
+yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd, bool defer_init,
                          const yukilinker_c_open_options* options, yukilinker_c_error* output) {
   OperationGuard operation;
   error(output, YUKILINKER_C_OK, YUKILINKER_C_SOURCE);
@@ -305,7 +308,8 @@ yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd,
     error(output, YUKILINKER_C_BUSY, YUKILINKER_C_SOURCE);
     return {};
   }
-  if (!valid_options(options) || (from_fd ? fd < 0 : !path)) {
+  if (!valid_options(options) || (from_fd ? fd < 0 : !path) ||
+      (defer_init && options->backend != YUKILINKER_C_BACKEND_PRIVATE)) {
     error(output, YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_SOURCE);
     return {};
   }
@@ -347,9 +351,9 @@ yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd,
   error(&result, YUKILINKER_C_OK, YUKILINKER_C_SOURCE);
   void* raw = nullptr;
   if (options->backend == YUKILINKER_C_BACKEND_PRIVATE) {
-    LoadOptions request{sizeof(request),          options->flags,  options->file_backed,
-                        options->trusted_runtime, options->origin, context,
-                        options->force_load};
+    LoadOptions request{sizeof(request),          options->flags,      options->file_backed,
+                        options->trusted_runtime, options->origin,     context,
+                        options->force_load,      defer_init ? 1U : 0U};
     yukilinker_c_error_detail detail{};
     raw =
         from_fd ? loader_open_fd(fd, &request, &detail) : loader_open_path(path, &request, &detail);
@@ -385,18 +389,77 @@ yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd,
   }
   slot->raw = raw;
   slot->reference = YUKILINKER_C_REFERENCE_OWNED;
-  slot->state = YUKILINKER_C_HANDLE_READY;
+  if (defer_init && slot->backend == YUKILINKER_C_BACKEND_PRIVATE) {
+    const auto* loaded = private_image(*slot);
+    slot->state = (loaded && loaded->phase == Phase::Ready) ? YUKILINKER_C_HANDLE_READY
+                                                            : YUKILINKER_C_HANDLE_OPENING;
+  } else {
+    slot->state = YUKILINKER_C_HANDLE_READY;
+  }
   return identity(slot);
 }
 
 yukilinker_c_handle open_path(void* runtime, const char* path,
                               const yukilinker_c_open_options* options,
                               yukilinker_c_error* output) {
-  return open(runtime, path, -1, false, options, output);
+  return open(runtime, path, -1, false, false, options, output);
 }
 yukilinker_c_handle open_fd(void* runtime, int fd, const yukilinker_c_open_options* options,
                             yukilinker_c_error* output) {
-  return open(runtime, nullptr, fd, true, options, output);
+  return open(runtime, nullptr, fd, true, false, options, output);
+}
+yukilinker_c_handle premap_fd(void* runtime, int fd, const yukilinker_c_open_options* options,
+                              yukilinker_c_error* output) {
+  return open(runtime, nullptr, fd, true, true, options, output);
+}
+
+uint32_t activate(void* opaque, yukilinker_c_handle handle, yukilinker_c_error* output) {
+  OperationGuard operation;
+  error(output, YUKILINKER_C_OK, YUKILINKER_C_INITIALIZATION);
+  auto* runtime = owner(opaque);
+  if (!runtime) {
+    error(output, YUKILINKER_C_STALE_TOKEN, YUKILINKER_C_INITIALIZATION);
+    return YUKILINKER_C_STALE_TOKEN;
+  }
+  auto* slot = find(runtime, handle);
+  if (!slot) {
+    error(output, YUKILINKER_C_INVALID_HANDLE, YUKILINKER_C_INITIALIZATION);
+    return YUKILINKER_C_INVALID_HANDLE;
+  }
+  if (slot->backend != YUKILINKER_C_BACKEND_PRIVATE) {
+    error(output, YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_INITIALIZATION);
+    return YUKILINKER_C_UNSUPPORTED;
+  }
+  if (slot->pending || slot->reference != YUKILINKER_C_REFERENCE_OWNED ||
+      slot->state == YUKILINKER_C_HANDLE_UNCERTAIN || system_uncertain(runtime->modules)) {
+    error(output, YUKILINKER_C_BUSY, YUKILINKER_C_INITIALIZATION);
+    if (output && (slot->state == YUKILINKER_C_HANDLE_UNCERTAIN || exit_cleanup_uncertain()))
+      output->execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+    return YUKILINKER_C_BUSY;
+  }
+  auto* current = private_image(*slot);
+  if (!current) {
+    error(output, YUKILINKER_C_INVALID_HANDLE, YUKILINKER_C_INITIALIZATION);
+    return YUKILINKER_C_INVALID_HANDLE;
+  }
+  if (slot->state == YUKILINKER_C_HANDLE_READY && current->phase == Phase::Ready)
+    return YUKILINKER_C_OK;
+  Pending pending(runtime->modules, slot);
+  yukilinker_c_error_detail detail{};
+  const bool ok = loader_activate(slot->raw, &detail);
+  pending.finish();
+  if (slot->state == YUKILINKER_C_HANDLE_UNCERTAIN) {
+    error(output, YUKILINKER_C_BUSY, YUKILINKER_C_INITIALIZATION);
+    if (output) output->execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+    return YUKILINKER_C_BUSY;
+  }
+  if (ok) {
+    slot->state = YUKILINKER_C_HANDLE_READY;
+    return YUKILINKER_C_OK;
+  }
+  private_error(output, detail);
+  if (pending.host_entered && output) output->execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+  return detail.code != YUKILINKER_C_OK ? detail.code : YUKILINKER_C_INVALID_ELF;
 }
 
 yukilinker_c_lookup_result lookup(void* opaque, yukilinker_c_handle handle, const char* name,
@@ -408,8 +471,15 @@ yukilinker_c_lookup_result lookup(void* opaque, yukilinker_c_handle handle, cons
   error(&result.error, runtime ? YUKILINKER_C_INVALID_HANDLE : YUKILINKER_C_STALE_TOKEN,
         YUKILINKER_C_METADATA);
   if (!slot || !name) return result;
+  if (slot->state == YUKILINKER_C_HANDLE_OPENING && !slot->pending &&
+      slot->backend == YUKILINKER_C_BACKEND_PRIVATE) {
+    if (const auto* image = private_image(*slot); image && image->phase == Phase::Ready)
+      slot->state = YUKILINKER_C_HANDLE_READY;
+  }
   if (slot->state != YUKILINKER_C_HANDLE_READY || system_uncertain(runtime->modules)) {
-    error(&result.error, YUKILINKER_C_BUSY, YUKILINKER_C_METADATA);
+    error(&result.error, YUKILINKER_C_BUSY,
+          slot->state == YUKILINKER_C_HANDLE_OPENING && !slot->pending ? YUKILINKER_C_INITIALIZATION
+                                                                       : YUKILINKER_C_METADATA);
     return result;
   }
   Pending pending(runtime->modules, slot);
@@ -646,6 +716,14 @@ yukilinker_c_handle module_open_path(void* runtime, const char* path,
 yukilinker_c_handle module_open_fd(void* runtime, int fd, const yukilinker_c_open_options* options,
                                    yukilinker_c_error* output) {
   return open_fd(runtime, fd, options, output);
+}
+yukilinker_c_handle module_premap_fd(void* runtime, int fd,
+                                     const yukilinker_c_open_options* options,
+                                     yukilinker_c_error* output) {
+  return premap_fd(runtime, fd, options, output);
+}
+uint32_t module_activate(void* opaque, yukilinker_c_handle handle, yukilinker_c_error* output) {
+  return activate(opaque, handle, output);
 }
 yukilinker_c_lookup_result module_lookup(void* opaque, yukilinker_c_handle handle, const char* name,
                                          const char* version) {

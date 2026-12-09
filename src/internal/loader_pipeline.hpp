@@ -113,6 +113,7 @@ bool image_is_pinned(const ImageState* image);
 // preparing, has failed, or holds a slot that is not code; once code ran, a failure leaves those
 // images Failed. Either way it drops the one reference the caller took for this open.
 bool initialize_reused(ImageState* image);
+bool activate_reused(ImageState* image, bool enter_wait_slot = false);
 // Every Verneed's vn_file names a library this image's DT_NEEDED entries resolved to (by its
 // soname); INVALID_ELF/METADATA, naming the file, otherwise. Run once open_dependencies is done.
 bool verneed_files_resolved(ImageState* image);
@@ -226,6 +227,7 @@ int loader_destroy_context(void* opaque);
 void* loader_open_fd(int fd, const LoadOptions* options, yukilinker_c_error_detail* output);
 void* loader_open_path(const char* path, const LoadOptions* options,
                        yukilinker_c_error_detail* error);
+bool loader_activate(void* handle, yukilinker_c_error_detail* output);
 LookupValue loader_lookup(void* handle, const char* name, const char* version);
 CloseStatus loader_close(void* handle, yukilinker_c_error_detail* output);
 void loader_prepare_fork();

@@ -17,6 +17,10 @@ yukilinker_c_handle module_open_path(void* runtime, const char* path,
                                      yukilinker_c_error* output);
 yukilinker_c_handle module_open_fd(void* runtime, int fd, const yukilinker_c_open_options* options,
                                    yukilinker_c_error* output);
+yukilinker_c_handle module_premap_fd(void* runtime, int fd,
+                                     const yukilinker_c_open_options* options,
+                                     yukilinker_c_error* output);
+uint32_t module_activate(void* opaque, yukilinker_c_handle handle, yukilinker_c_error* output);
 yukilinker_c_lookup_result module_lookup(void* opaque, yukilinker_c_handle handle, const char* name,
                                          const char* version);
 uint32_t module_query(void* opaque, yukilinker_c_handle handle, yukilinker_c_handle_info* output);

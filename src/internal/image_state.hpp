@@ -154,6 +154,7 @@ struct ImageState {
   bool linked = false;
   bool host = false;
   bool executed = false;
+  bool premapped = false;
   // Seals the image against new observers and private key values through unmap and dependency
   // close. A failed-open sweep also sets this without changing the phase that waiters observe.
   bool releasing = false;
@@ -226,8 +227,16 @@ static inline void revoke_reference(ImageState* image) {
   --image->pending_references;
 }
 
+static inline bool pinned_nodelete(const ImageState* image) {
+  if (!(image->flags & RTLD_NODELETE)) return false;
+  return !image->premapped || image->executed ||
+         (image->nodelete_reasons &
+          (YUKILINKER_C_NODELETE_FAILED_EXECUTION | YUKILINKER_C_NODELETE_FORK)) != 0;
+}
+
 static inline bool image_loading(const ImageState* image) {
-  return image->phase == Phase::Preparing || image->phase == Phase::Relocated ||
+  return image->phase == Phase::Preparing ||
+         (image->phase == Phase::Relocated && !image->premapped) ||
          image->phase == Phase::Initializing;
 }
 
@@ -238,7 +247,8 @@ static inline bool accessible_image(const ImageState* image) {
   if (image->phase == Phase::Closing || image->phase == Phase::Retired ||
       image->phase == Phase::Failed)
     return false;
-  return image->phase == Phase::Ready || pthread_equal(image->loading_thread, pthread_self());
+  return image->phase == Phase::Ready || (image->phase == Phase::Relocated && image->premapped) ||
+         (image_loading(image) && pthread_equal(image->loading_thread, pthread_self()));
 #else
   return image->phase != Phase::Closing && image->phase != Phase::Retired &&
          image->phase != Phase::Failed;
@@ -250,7 +260,8 @@ static inline bool accessible_image(const ImageState* image) {
 // instead.
 static inline bool released_here(const ImageState* image) {
 #if YUKILINKER_FULL
-  return image->releasing && pthread_equal(image->loading_thread, pthread_self());
+  return image->releasing && image->loading_thread &&
+         pthread_equal(image->loading_thread, pthread_self());
 #else
   return image->releasing;
 #endif

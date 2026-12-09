@@ -491,6 +491,14 @@ bool initialize_graph(ImageState* image) {
   if (image->phase == Phase::Ready || image->phase == Phase::Initializing) return true;
   // A nested open failed to initialize it; the open that loaded it fails as well.
   if (image->phase == Phase::Failed) return fail(image->failure_code, image->failure_stage);
+  const bool was_premapped = image->premapped;
+  const bool had_unpublished_stubs = image->stubs_unpublished;
+#if YUKILINKER_FULL
+  const pthread_t previous_loader = image->loading_thread;
+  image->loading_thread = pthread_self();
+#endif
+  image->premapped = false;
+  image->stubs_unpublished = false;
   image->phase = Phase::Initializing;
   record_event(image, YUKILINKER_C_EVENT_CONSTRUCTOR);
   bool initialized = true;
@@ -506,11 +514,25 @@ bool initialize_graph(ImageState* image) {
   }
   if (!initialized) {
     // Left Initializing, every later walk would take it for done.
+    if (image->executed) {
+      image->flags |= RTLD_NODELETE;
+      image->nodelete_reasons |= YUKILINKER_C_NODELETE_FAILED_EXECUTION;
+    } else {
+      image->premapped = was_premapped;
+      image->stubs_unpublished = had_unpublished_stubs;
+#if YUKILINKER_FULL
+      image->loading_thread = previous_loader;
+#endif
+    }
     image->phase = Phase::Failed;
     record_failure(image);
+    record_event(image, YUKILINKER_C_EVENT_LOAD_FAILURE, image->failure_code);
     return false;
   }
   image->phase = Phase::Ready;
+#if YUKILINKER_FULL
+  image->loading_thread = {};
+#endif
   record_event(image, YUKILINKER_C_EVENT_READY);
   image->initialization_order = ++g_initialization_order;
   return true;
@@ -532,7 +554,7 @@ void remove_open_flags(ImageState* image, AddedOpenFlags added) {
 }
 
 bool initialize_reused(ImageState* image) {
-  if (reused_graph_valid(image, ++g_graph_visit) && initialize_graph(image)) return true;
+  if (activate_reused(image, false)) return true;
   revoke_reference(image);
   return false;
 }
@@ -869,6 +891,54 @@ bool group_initialized(uint64_t first_generation) {
 
 }  // namespace
 
+bool activate_reused(ImageState* image, bool enter_wait_slot) {
+#if YUKILINKER_FULL
+  if (!ensure_initializing_key()) {
+    if (g_keys_retired)
+      fail(YUKILINKER_C_BUSY, YUKILINKER_C_RETIREMENT);
+    else
+      fail(YUKILINKER_C_NO_MEMORY, YUKILINKER_C_INITIALIZATION);
+    return false;
+  }
+  struct Finished {
+    ~Finished() { notify_load_waiters(); }
+  } finished;
+  struct Loading {
+    int slot = -2;
+    Loading(bool active, const ImageState* target) {
+      if (active && !g_loading_parent)
+        slot = wait_slot_enter(YUKILINKER_C_LOAD_WAIT_LOAD, gettid(), target->generation,
+                               target->namespace_id, monotonic_now_ns());
+    }
+    ~Loading() { wait_slot_leave(slot); }
+    Loading(const Loading&) = delete;
+    Loading& operator=(const Loading&) = delete;
+  } loading(enter_wait_slot, image);
+#else
+  (void)enter_wait_slot;
+#endif
+  const bool ok = reused_graph_valid(image, ++g_graph_visit) && initialize_graph(image) &&
+                  (image->load_root != image || group_initialized(image->generation));
+  if (!ok && image->load_root) {
+    bool group_ran = false;
+    for (auto* member = g_first_image; member; member = member->next) {
+      if (member->load_root == image->load_root && member->executed) {
+        group_ran = true;
+        break;
+      }
+    }
+    if (group_ran) {
+      for (auto* member = g_first_image; member; member = member->next) {
+        if (member->load_root != image->load_root) continue;
+        member->flags |= RTLD_NODELETE;
+        member->nodelete_reasons |= YUKILINKER_C_NODELETE_FAILED_EXECUTION;
+        member->stubs_unpublished = false;
+      }
+    }
+  }
+  return ok;
+}
+
 SoHandle* dlopen_memfd_offset(int memfd, const char* name, bool file_backed, uint64_t source_offset,
                               const LoadPlacement* placement, const RelroOptions* relro,
                               bool by_path) {
@@ -929,8 +999,29 @@ SoHandle* dlopen_memfd_offset(int memfd, const char* name, bool file_backed, uin
          fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_PROTECTION));
     g_relocation_pass = 1;
     const bool own_group = in_group(root, first_generation);
+    const bool defer_init = g_open_options && g_open_options->defer_init;
     bool initialized = false;
-    if (ready && own_group) {
+    if (ready && defer_init) {
+      if (own_group) {
+        for (auto* image = g_first_image; image; image = image->next) {
+          if (!in_group(image, first_generation) || image->phase != Phase::Relocated) continue;
+          image->premapped = true;
+#if YUKILINKER_FULL
+          image->loading_thread = {};
+#endif
+          if (!image->executed) image->stubs_unpublished = true;
+        }
+        initialized = true;
+      } else {
+        const AddedOpenFlags added = add_open_flags(
+            root, g_open_options ? g_open_options->flags : static_cast<uint32_t>(RTLD_NOW));
+        initialized = reused_graph_valid(root, ++g_graph_visit);
+        if (!initialized) {
+          remove_open_flags(root, added);
+          revoke_reference(root);
+        }
+      }
+    } else if (ready && own_group) {
       initialized = initialize_graph(root) && group_initialized(first_generation);
     } else if (ready) {
       // As Bionic, the flags are the image's before its constructors run; a failure takes back
@@ -1040,7 +1131,8 @@ namespace {
 // does, whatever its open count. Only an explicit retirement of its context, which has sealed it
 // (Destroying), may unload it.
 bool kept_global(const ImageState* image) {
-  return (image->flags & RTLD_GLOBAL) && image->context->retirement != Retirement::kDestroying;
+  return (image->flags & RTLD_GLOBAL) && (!image->premapped || image->executed) &&
+         image->context->retirement != Retirement::kDestroying;
 }
 
 // Wakes the opens waiting for an image this collection was retiring. The lock is held, and a
@@ -1210,9 +1302,8 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
                   (image->generation < first_new && !image->references && !image->snapshot_refs &&
                    !image->lease_refs &&
                    (may_reap_threads || (!image->tls_users && !image->thread_destructors)) &&
-                   !(image->flags & RTLD_NODELETE) && !reentry_kept(image) && !kept_global(image) &&
-                   image->phase != Phase::Preparing && image->phase != Phase::Relocated &&
-                   image->phase != Phase::Initializing);
+                   !pinned_nodelete(image) && !reentry_kept(image) && !kept_global(image) &&
+                   !image_loading(image));
   }
   if (!candidate) return true;
   {
@@ -1226,9 +1317,8 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
     for (auto* image = g_first_image; image; image = image->next)
       if (image->references || image->snapshot_refs || image->lease_refs ||
           (!may_reap_threads && (image->tls_users || image->thread_destructors)) ||
-          (image->flags & RTLD_NODELETE) || reentry_kept(image) || kept_global(image) ||
-          image->phase == Phase::Preparing || image->phase == Phase::Relocated ||
-          image->phase == Phase::Initializing || image->generation >= first_new)
+          pinned_nodelete(image) || reentry_kept(image) || kept_global(image) ||
+          image_loading(image) || image->generation >= first_new)
         mark_image(image);
 #if YUKILINKER_FULL
     if (may_reap_threads) {
@@ -1301,9 +1391,9 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
 #if defined(YUKILINKER_RUNTIME)
   if (image_observer_active()) {
     const auto pre_unmappable = [](const ImageState* image) {
-      return image->phase == Phase::Closing && !image->host && !image->mapping_released &&
-             !image->pre_unmap_checked && !image->lifecycle.initialized && !held_image(image) &&
-             !reentry_kept(image);
+      return image->phase == Phase::Closing && !image->host && !image->premapped &&
+             !image->mapping_released && !image->pre_unmap_checked &&
+             !image->lifecycle.initialized && !held_image(image) && !reentry_kept(image);
     };
     const auto query_pre_unmap = [](ImageState* image) {
       image->pre_unmap_checked = true;
@@ -1381,7 +1471,7 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
           continue;
         }
 #if defined(YUKILINKER_RUNTIME)
-        if (!image->host && !image->pre_unmap_checked) {
+        if (!image->host && !image->premapped && !image->pre_unmap_checked) {
           image->pre_unmap_checked = true;
           if (!image_observer_pre_unmap(image)) {
             image->observer_kept = true;
@@ -1468,8 +1558,9 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
         }
 #if defined(YUKILINKER_RUNTIME)
         const yukilinker_c_image_id retired_id =
-            image->host ? yukilinker_c_image_id{}
-                        : yukilinker_c_image_id{image->generation, image->namespace_id};
+            (image->host || image->premapped)
+                ? yukilinker_c_image_id{}
+                : yukilinker_c_image_id{image->generation, image->namespace_id};
 #endif
         unregister_image(image);
         discard_exit_callbacks(image);
@@ -1588,7 +1679,7 @@ bool scope_retirable(const Context* scope) {
   bool tls_held = false;
   for (auto* image = g_first_image; image; image = image->next) {
     if (image->context != scope) continue;
-    if ((image->flags & RTLD_NODELETE) || held_outside_tls(image) || image_loading(image) ||
+    if (pinned_nodelete(image) || held_outside_tls(image) || image_loading(image) ||
         image->releasing)
       return false;
     tls_held |= image->tls_users || image->thread_destructors;
@@ -1972,7 +2063,7 @@ bool finish_shutdown() {
 bool shutdown_unfinishable() {
   // What no later call can retire: an RTLD_NODELETE image left in the sealed default context.
   for (auto* image = g_first_image; image; image = image->next)
-    if (image->context == &g_default_context && (image->flags & RTLD_NODELETE)) return true;
+    if (image->context == &g_default_context && pinned_nodelete(image)) return true;
   return false;
 }
 #endif  // #if YUKILINKER_FULL

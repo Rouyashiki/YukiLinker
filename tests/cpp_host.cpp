@@ -2511,6 +2511,62 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
   auto restored = yukilinker::Runtime::adopt(identity);
   runtime.swap(restored);
   assert(runtime.stats());
+  {
+    char track_path[4096];
+    snprintf(track_path, sizeof(track_path), "%s/libpremap_track.so", directory);
+    const int fd = open(track_path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    auto premapped = runtime.premap_fd(fd);
+    assert(close(fd) == 0 && premapped);
+    assert(premapped.value.symbol<int (*)()>("premap_track_answer").error.code() ==
+           yukilinker::Code::Busy);
+    assert(!premapped.value.activate());
+    const auto fn = premapped.value.symbol<int (*)()>("premap_track_answer");
+    assert(fn && fn.value() == 101);
+    assert(premapped.value.close().private_mapping_unmapped());
+
+    // RTLD_NODELETE | RTLD_GLOBAL premapped images must unmap cleanly if discarded before activate.
+    const int nd_fd = open(track_path, O_RDONLY | O_CLOEXEC);
+    assert(nd_fd >= 0);
+    yukilinker::OpenOptions nd_opts;
+    nd_opts.native.flags = RTLD_NOW | RTLD_NODELETE | RTLD_GLOBAL;
+    auto nd_pre = runtime.premap_fd(nd_fd, nd_opts);
+    assert(close(nd_fd) == 0 && nd_pre);
+    const auto nd_closed = nd_pre.value.close();
+    assert(!nd_closed.handle_valid() && nd_closed.private_mapping_unmapped());
+
+    // Cross-thread activation must succeed and activate RTLD_GLOBAL retention thereafter.
+    auto ctx = runtime.context();
+    assert(ctx);
+    const int xt_fd = open(track_path, O_RDONLY | O_CLOEXEC);
+    assert(xt_fd >= 0);
+    yukilinker::OpenOptions xt_opts;
+    xt_opts.native.flags = RTLD_NOW | RTLD_GLOBAL;
+    xt_opts.native.context = ctx.native_handle();
+    auto xt_pre = runtime.premap_fd(xt_fd, xt_opts);
+    assert(close(xt_fd) == 0 && xt_pre);
+    struct ActivateArg {
+      yukilinker::Module* mod;
+      bool ok;
+    } xt_arg{&xt_pre.value, false};
+    pthread_t worker;
+    assert(pthread_create(
+               &worker, nullptr,
+               [](void* opaque) -> void* {
+                 auto* arg = static_cast<ActivateArg*>(opaque);
+                 arg->ok = !arg->mod->activate();
+                 return nullptr;
+               },
+               &xt_arg) == 0);
+    assert(pthread_join(worker, nullptr) == 0 && xt_arg.ok);
+    const auto xt_fn = xt_pre.value.symbol<int (*)()>("premap_track_answer");
+    assert(xt_fn && xt_fn.value() == 101);
+    const auto xt_closed = xt_pre.value.close();
+    assert(xt_closed.handle_valid() && !xt_closed.private_mapping_unmapped());
+    assert(ctx.destroy());
+    const auto xt_final = xt_pre.value.close();
+    assert(!xt_final.handle_valid());
+  }
   check_deleted_key_shutdown(runtime, directory);
   assert(runtime.destroy() && !runtime);
   puts("PASS C++ ownership, cleanup retry and lifecycle");

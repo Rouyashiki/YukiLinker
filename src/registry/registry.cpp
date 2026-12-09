@@ -169,9 +169,7 @@ bool retired_namespace(const void* opaque) {
 // Another thread's load stays hidden until it is ready. Failed and closing images stay
 // queryable while something pins them.
 bool foreign_load(const ImageState* image) {
-  return (image->phase == Phase::Preparing || image->phase == Phase::Relocated ||
-          image->phase == Phase::Initializing) &&
-         !pthread_equal(image->loading_thread, pthread_self());
+  return image_loading(image) && !pthread_equal(image->loading_thread, pthread_self());
 }
 
 // The typed counter a lease kind maintains; an observer lease has none.
@@ -506,8 +504,10 @@ uint32_t registry_image_acquire_kind(yukilinker_c_image_id id, uint32_t kind, ui
   if (kind > YUKILINKER_C_LEASE_HOST_BRIDGE) return YUKILINKER_C_UNSUPPORTED;
   auto* image = find_image_id(id);
   if (!image || !accessible_image(image)) return YUKILINKER_C_STALE_TOKEN;
-  // An image of a context under retirement gains no pin.
-  if (context_sealed(image->context)) return YUKILINKER_C_BUSY;
+  // An image of a context under retirement gains no pin, and an unactivated
+  // premapped image cannot grant an execution lease before constructors run.
+  if (context_sealed(image->context) || (image->premapped && kind == YUKILINKER_C_LEASE_EXECUTION))
+    return YUKILINKER_C_BUSY;
   const uint64_t token = fresh_lease_token();
   if (token == 0) return YUKILINKER_C_NO_MEMORY;
   auto* entry = allocate_object<RuntimeImageLease>();

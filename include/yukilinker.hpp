@@ -139,6 +139,13 @@ class Module {
     if (code == YUKILINKER_C_OK) handle_ = {};
     return static_cast<Code>(code);
   }
+  Error activate() noexcept {
+    Error result;
+    const auto code = yukilinker_c_activate(owner_, handle_, &result.native);
+    if (result.native.detail.code == YUKILINKER_C_OK && code != YUKILINKER_C_OK)
+      result.native.detail.code = code;
+    return result;
+  }
   Result<yukilinker_c_handle_info> query() const noexcept {
     Result<yukilinker_c_handle_info> result;
     result.error.native.detail.code = yukilinker_c_query(owner_, handle_, &result.value);
@@ -379,6 +386,11 @@ class Runtime {
   Result<Module> open_fd(int fd, const OpenOptions& options = OpenOptions{}) noexcept {
     yukilinker_c_error error{};
     const auto token = yukilinker_c_open_fd(handle_, fd, &options.native, &error);
+    return {Module::adopt(handle_, token), Error{error}};
+  }
+  Result<Module> premap_fd(int fd, const OpenOptions& options = OpenOptions{}) noexcept {
+    yukilinker_c_error error{};
+    const auto token = yukilinker_c_premap_fd(handle_, fd, &options.native, &error);
     return {Module::adopt(handle_, token), Error{error}};
   }
   Result<Snapshot> snapshot(const Context* context = nullptr,

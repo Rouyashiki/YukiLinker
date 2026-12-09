@@ -729,7 +729,8 @@ enum yukilinker_c_feature {
   YUKILINKER_C_FEATURE_RESOURCE_LIMITS = 26,
   YUKILINKER_C_FEATURE_TRUSTED_HANDOFF = 27,
   YUKILINKER_C_FEATURE_CONTROLLED_FORK = 28,
-  YUKILINKER_C_FEATURE_IMAGE_OBSERVER = 32
+  YUKILINKER_C_FEATURE_IMAGE_OBSERVER = 32,
+  YUKILINKER_C_FEATURE_DEFERRED_INIT = 33
 };
 
 /* Pure queries: no allocation, runtime state, TLS keys or atfork registration. */
@@ -825,6 +826,22 @@ yukilinker_c_open_path(yukilinker_c_runtime* runtime, const char* path,
 YUKILINKER_C_API yukilinker_c_handle yukilinker_c_open_fd(yukilinker_c_runtime* runtime, int fd,
                                                           const yukilinker_c_open_options* options,
                                                           yukilinker_c_error* error);
+
+/* Maps, resolves dependencies, relocates and applies RELRO protection for a PRIVATE image
+ * closure without executing any PRIVATE image code (DT_INIT, DT_INIT_ARRAY, STT_GNU_IFUNC or
+ * IRELATIVE). Refuses SYSTEM backend, CFI builds, or closures requiring IFUNC/IRELATIVE resolvers
+ * with YUKILINKER_C_UNSUPPORTED and rolls back all PRIVATE mappings created by this call
+ * (error.execution still reflects host system_open/system_symbol calls). Lookups return
+ * YUKILINKER_C_BUSY until yukilinker_c_activate succeeds. */
+YUKILINKER_C_API yukilinker_c_handle
+yukilinker_c_premap_fd(yukilinker_c_runtime* runtime, int fd,
+                       const yukilinker_c_open_options* options, yukilinker_c_error* error);
+
+/* Runs deferred constructors and process-exit registration in dependency order for a premapped
+ * PRIVATE handle, advancing its closure to YUKILINKER_C_IMAGE_READY. Idempotent when Ready. */
+YUKILINKER_C_API uint32_t yukilinker_c_activate(yukilinker_c_runtime* runtime,
+                                                yukilinker_c_handle handle,
+                                                yukilinker_c_error* error);
 
 /* found distinguishes a valid null-valued symbol from a miss. Returned addresses are borrowed.
  * Hold an execution lease or otherwise prevent retirement for the full duration of calls. */

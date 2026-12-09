@@ -346,8 +346,10 @@ bool lookup_control_compatible(ImageState* image, void* handle, const SymbolTarg
   if (!image) return fail(YUKILINKER_C_BUSY, YUKILINKER_C_METADATA, name, version);
   void* address = nullptr;
   if (accessor.found) {
-    if (accessor.image && accessor.image->phase == Phase::Preparing)
-      return fail(YUKILINKER_C_BUSY, YUKILINKER_C_METADATA, name, version);
+    if (accessor.image && (accessor.image->phase == Phase::Preparing || accessor.image->premapped))
+      return fail(YUKILINKER_C_BUSY,
+                  accessor.image->premapped ? YUKILINKER_C_INITIALIZATION : YUKILINKER_C_METADATA,
+                  name, version);
     if (accessor.image && ELF64_ST_TYPE(accessor.symbol->st_info) != STT_FUNC &&
         ELF64_ST_TYPE(accessor.symbol->st_info) != STT_GNU_IFUNC)
       return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA, name, version);
@@ -416,8 +418,9 @@ LookupValue lookup_locked(void* handle, const char* name, const char* version, I
       fail(YUKILINKER_C_INVALID_HANDLE, YUKILINKER_C_METADATA);
       return result;
     }
-    if (image->phase == Phase::Preparing) {
-      fail(YUKILINKER_C_BUSY, YUKILINKER_C_METADATA);
+    if (image->phase == Phase::Preparing || image->premapped) {
+      fail(YUKILINKER_C_BUSY,
+           image->premapped ? YUKILINKER_C_INITIALIZATION : YUKILINKER_C_METADATA);
       return result;
     }
     target = handle_target(image, name, version);
@@ -443,8 +446,9 @@ LookupValue lookup_locked(void* handle, const char* name, const char* version, I
     return result;
   }
   // A cycle's dependency can still be preparing while the image that needs it is relocated.
-  if (target.image && target.image->phase == Phase::Preparing) {
-    fail(YUKILINKER_C_BUSY, YUKILINKER_C_METADATA);
+  if (target.image && (target.image->phase == Phase::Preparing || target.image->premapped)) {
+    fail(YUKILINKER_C_BUSY,
+         target.image->premapped ? YUKILINKER_C_INITIALIZATION : YUKILINKER_C_METADATA);
     return result;
   }
 #if YUKILINKER_FULL
@@ -730,7 +734,10 @@ void unlock_after_fork(int child) {
       // A paused close or a sealed context resumes only the finalizers that had not begun.
       if (image->phase == Phase::Closing && (paused_close || context_sealed(image->context)))
         continue;
-      if (image->phase != Phase::Ready && !pthread_equal(image->loading_thread, pthread_self())) {
+      if (image->phase == Phase::Relocated && image->premapped && !image->pending_references)
+        continue;
+      if (image->phase != Phase::Ready &&
+          (!image->loading_thread || !pthread_equal(image->loading_thread, pthread_self()))) {
         image->phase = Phase::Retired;
         image->flags |= RTLD_NODELETE;
         image->nodelete_reasons |= YUKILINKER_C_NODELETE_FORK;
@@ -1531,7 +1538,8 @@ bool durable_step(const ImageState* image, const ImageState* group) {
 // well (reaches_caller checks it first): another open's failure sweep releases even a NODELETE
 // image of that open.
 bool durable_holder(const ImageState* image, const ImageState* group, const ImageState* dropped) {
-  if (image->flags & (RTLD_NODELETE | RTLD_GLOBAL)) return true;
+  if ((!image->premapped || image->executed) && (image->flags & (RTLD_NODELETE | RTLD_GLOBAL)))
+    return true;
   if (image->load_root == group && image_loading(image)) return true;
   return image->phase == Phase::Ready && image->references > (image == dropped ? 1U : 0U);
 }
@@ -1625,6 +1633,7 @@ int module_dladdr(const void* address, Dl_info* info) {
   OperationGuard operation;
   auto* image = caller_image(const_cast<void*>(address));
   if (!image) return host_dladdr(address, info);
+  if (image->premapped) return 0;
   if (!info) return 0;
   *info = {};
   info->dli_fname = image->origin;
@@ -1762,6 +1771,52 @@ void* loader_open_fd(int fd, const LoadOptions* options, yukilinker_c_error_deta
 void* loader_open_path(const char* path, const LoadOptions* options,
                        yukilinker_c_error_detail* error) {
   return loader_open_path_impl(path, options, error);
+}
+bool loader_activate(void* handle, yukilinker_c_error_detail* output) {
+  OperationGuard operation;
+  yukilinker_c_error_detail error{};
+  ErrorScope scope(&error, nullptr, true);
+  if (exit_cleanup_uncertain()) {
+    fail(YUKILINKER_C_BUSY, YUKILINKER_C_RETIREMENT);
+    if (output) *output = error;
+    return false;
+  }
+#if YUKILINKER_FULL
+  uint64_t waited_since = 0;
+#endif
+  ImageState* image = nullptr;
+  for (;;) {
+    image = state_of(static_cast<SoHandle*>(handle));
+    if (!image || !committed_references(image) || image->phase == Phase::Closing) {
+      fail(YUKILINKER_C_INVALID_HANDLE, YUKILINKER_C_INITIALIZATION);
+      if (output) *output = error;
+      return false;
+    }
+#if YUKILINKER_FULL
+    if (!accessible_image(image) && wait_for_load(image, image->context, nullptr, &waited_since))
+      continue;
+#endif
+    break;
+  }
+  if (!accessible_image(image)) {
+    if (image->phase == Phase::Failed && image->failure_stage_known)
+      fail(image->failure_code, image->failure_stage);
+    else
+      fail(YUKILINKER_C_BUSY, YUKILINKER_C_INITIALIZATION);
+    if (output) *output = error;
+    return false;
+  }
+  if (image->phase == Phase::Ready) {
+    if (output) *output = error;
+    return true;
+  }
+  if (image->origin[0] != '\0')
+    (void)snprintf(error.object, sizeof(error.object), "%s", image->origin);
+  const bool ok = activate_reused(image, true);
+  if (!ok && error.code == YUKILINKER_C_OK)
+    fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_INITIALIZATION);
+  if (output) *output = error;
+  return ok;
 }
 LookupValue loader_lookup(void* handle, const char* name, const char* version) {
   OperationGuard operation;

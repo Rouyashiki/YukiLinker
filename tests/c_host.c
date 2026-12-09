@@ -6,7 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // clang-format off: exercise repeated standalone C inclusion.
@@ -126,6 +129,157 @@ static void check_private_key_scope(yukilinker_c_runtime* runtime, const char* d
   assert(yukilinker_c_context_destroy(runtime, context));
   puts("PASS private pthread key versions and weak imports");
 }
+
+static void check_deferred_init(yukilinker_c_runtime* runtime, const char* directory) {
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_DEFERRED_INIT));
+  int* counts = (int*)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  assert(counts != MAP_FAILED);
+  char addr_buf[32];
+  snprintf(addr_buf, sizeof(addr_buf), "%llx", (unsigned long long)(uintptr_t)counts);
+  assert(setenv("YUKILINKER_TEST_PREMAP_COUNTS", addr_buf, 1) == 0);
+
+  char track_path[4096];
+  char ifunc_path[4096];
+  snprintf(track_path, sizeof(track_path), "%s/libpremap_track.so", directory);
+  snprintf(ifunc_path, sizeof(ifunc_path), "%s/libpremap_ifunc.so", directory);
+
+  int ifunc_fd = open(ifunc_path, O_RDONLY | O_CLOEXEC);
+  assert(ifunc_fd >= 0);
+  yukilinker_c_open_options sys_opts = {
+      .size = sizeof(sys_opts), .backend = YUKILINKER_C_BACKEND_SYSTEM, .flags = RTLD_NOW};
+  yukilinker_c_error error = {0};
+  yukilinker_c_handle bad = yukilinker_c_premap_fd(runtime, ifunc_fd, &sys_opts, &error);
+  assert(!bad.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED);
+  assert(error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED);
+
+  yukilinker_c_open_options priv_opts = {
+      .size = sizeof(priv_opts), .backend = YUKILINKER_C_BACKEND_PRIVATE, .flags = RTLD_NOW};
+  bad = yukilinker_c_premap_fd(runtime, ifunc_fd, &priv_opts, &error);
+  assert(close(ifunc_fd) == 0);
+  assert(!bad.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED);
+  assert(error.detail.stage == YUKILINKER_C_RELOCATIONS && !error.detail.cleanup_incomplete);
+  assert(counts[2] == 0);
+  yukilinker_c_runtime_stats stats = {0};
+  assert(yukilinker_c_query_stats(runtime, &stats) == YUKILINKER_C_OK && stats.images == 0 &&
+         stats.mapped_bytes == 0);
+
+  struct observer_state obs_state = {.runtime = runtime};
+  yukilinker_c_image_observer_services obs = {.size = sizeof(obs),
+                                              .version = YUKILINKER_C_IMAGE_OBSERVER_VERSION,
+                                              .context = &obs_state,
+                                              .notify = test_image_observer_notify};
+  assert(yukilinker_c_image_observer_bind(runtime, &obs) == YUKILINKER_C_OK);
+
+  int track_fd = open(track_path, O_RDONLY | O_CLOEXEC);
+  assert(track_fd >= 0);
+  yukilinker_c_handle handle = yukilinker_c_premap_fd(runtime, track_fd, &priv_opts, &error);
+  assert(close(track_fd) == 0 && handle.generation);
+  assert(counts[0] == 0 && counts[1] == 0 && obs_state.pre_init_count == 0);
+
+  yukilinker_c_handle_info hinfo = {0};
+  assert(yukilinker_c_query(runtime, handle, &hinfo) == YUKILINKER_C_OK);
+  assert(hinfo.state == YUKILINKER_C_HANDLE_OPENING &&
+         hinfo.reference == YUKILINKER_C_REFERENCE_OWNED);
+  yukilinker_c_image_record irec = {0};
+  assert(yukilinker_c_handle_image(runtime, handle, &irec) == YUKILINKER_C_OK);
+  assert(irec.phase == YUKILINKER_C_IMAGE_RELOCATED);
+  yukilinker_c_lease exec_lease = {0};
+  assert(yukilinker_c_image_acquire(runtime, irec.id, YUKILINKER_C_LEASE_EXECUTION, &exec_lease) ==
+             YUKILINKER_C_BUSY &&
+         exec_lease.value == 0);
+  yukilinker_c_lease obs_lease = {0};
+  assert(yukilinker_c_image_acquire(runtime, irec.id, YUKILINKER_C_LEASE_OBSERVER, &obs_lease) ==
+             YUKILINKER_C_OK &&
+         obs_lease.value != 0);
+  assert(yukilinker_c_image_release(runtime, &obs_lease) == YUKILINKER_C_OK &&
+         obs_lease.value == 0);
+  yukilinker_c_lookup_result blocked =
+      yukilinker_c_lookup(runtime, handle, "premap_track_answer", NULL);
+  assert(!blocked.found && blocked.error.detail.code == YUKILINKER_C_BUSY &&
+         blocked.error.detail.stage == YUKILINKER_C_INITIALIZATION);
+
+  // Fork child 1: discard premapped handle without executing constructors or destructors.
+  yukilinker_c_prepare_fork(runtime);
+  pid_t discard_pid = fork();
+  assert(discard_pid >= 0);
+  yukilinker_c_after_fork(runtime, discard_pid == 0);
+  if (discard_pid == 0) {
+    yukilinker_c_close_result dropped = yukilinker_c_close(runtime, handle);
+    if (dropped.handle_valid || !dropped.info.private_mapping_unmapped || counts[0] != 0 ||
+        counts[1] != 0)
+      _exit(2);
+    if (!yukilinker_c_runtime_destroy(runtime)) _exit(3);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(discard_pid, &status, 0) == discard_pid && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0);
+
+  // Fork child 2: activate premapped handle in child, run function, then close cleanly.
+  yukilinker_c_prepare_fork(runtime);
+  pid_t activate_pid = fork();
+  assert(activate_pid >= 0);
+  yukilinker_c_after_fork(runtime, activate_pid == 0);
+  if (activate_pid == 0) {
+    struct observer_state child_obs_state = {.runtime = runtime};
+    yukilinker_c_image_observer_services child_obs = {
+        .size = sizeof(child_obs),
+        .version = YUKILINKER_C_IMAGE_OBSERVER_VERSION,
+        .context = &child_obs_state,
+        .notify = test_image_observer_notify};
+    if (yukilinker_c_image_observer_bind(runtime, &child_obs) != YUKILINKER_C_OK) _exit(4);
+    int dup_fd = open(track_path, O_RDONLY | O_CLOEXEC);
+    if (dup_fd < 0) _exit(4);
+    yukilinker_c_error act_err = {0};
+    yukilinker_c_handle dup_handle = yukilinker_c_premap_fd(runtime, dup_fd, &priv_opts, &act_err);
+    close(dup_fd);
+    if (!dup_handle.generation) _exit(4);
+    if (yukilinker_c_activate(runtime, dup_handle, &act_err) != YUKILINKER_C_OK) _exit(5);
+    if (counts[0] != 1 || child_obs_state.pre_init_count != 1) _exit(6);
+    yukilinker_c_handle_info synced_info = {0};
+    if (yukilinker_c_query(runtime, handle, &synced_info) != YUKILINKER_C_OK ||
+        synced_info.state != YUKILINKER_C_HANDLE_READY)
+      _exit(7);
+    if (yukilinker_c_close(runtime, dup_handle).error.detail.code != YUKILINKER_C_OK) _exit(7);
+    if (yukilinker_c_forget(runtime, dup_handle) != YUKILINKER_C_OK) _exit(7);
+    if (yukilinker_c_activate(runtime, handle, &act_err) != YUKILINKER_C_OK || counts[0] != 1)
+      _exit(7);
+    yukilinker_c_lease child_exec = {0};
+    if (yukilinker_c_image_acquire(runtime, irec.id, YUKILINKER_C_LEASE_EXECUTION, &child_exec) !=
+            YUKILINKER_C_OK ||
+        !child_exec.value)
+      _exit(8);
+    if (yukilinker_c_image_release(runtime, &child_exec) != YUKILINKER_C_OK || child_exec.value)
+      _exit(8);
+    yukilinker_c_lookup_result sym =
+        yukilinker_c_lookup(runtime, handle, "premap_track_answer", NULL);
+    int (*fn)(void) = NULL;
+    memcpy(&fn, &sym.address, sizeof(fn));
+    if (!sym.found || !fn || fn() != 101) _exit(8);
+    yukilinker_c_close_result done = yukilinker_c_close(runtime, handle);
+    if (done.handle_valid || !done.info.private_mapping_unmapped || counts[1] != 1 ||
+        child_obs_state.retired_count != 1)
+      _exit(9);
+    if (yukilinker_c_image_observer_bind(runtime, NULL) != YUKILINKER_C_OK) _exit(10);
+    if (!yukilinker_c_runtime_destroy(runtime)) _exit(11);
+    _exit(0);
+  }
+  assert(waitpid(activate_pid, &status, 0) == activate_pid && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0);
+  assert(counts[0] == 1 && counts[1] == 1);
+
+  // Parent stayed unactivated throughout and unmaps with zero additional constructor/destructor
+  // runs.
+  assert(yukilinker_c_handle_image(runtime, handle, &irec) == YUKILINKER_C_OK &&
+         irec.phase == YUKILINKER_C_IMAGE_RELOCATED);
+  yukilinker_c_close_result parent_close = yukilinker_c_close(runtime, handle);
+  assert(!parent_close.handle_valid && parent_close.info.private_mapping_unmapped);
+  assert(counts[0] == 1 && counts[1] == 1 && obs_state.pre_init_count == 0);
+  assert(yukilinker_c_image_observer_bind(runtime, NULL) == YUKILINKER_C_OK);
+  assert(unsetenv("YUKILINKER_TEST_PREMAP_COUNTS") == 0);
+  assert(munmap(counts, 4096) == 0);
+  puts("PASS deferred-init premap, IFUNC refusal and fork role split");
+}
 #endif
 
 __attribute__((visibility("default"))) int yukilinker_test_run(const char* directory) {
@@ -178,6 +332,7 @@ __attribute__((visibility("default"))) int yukilinker_test_run(const char* direc
 #if !defined(YUKILINKER_TEST_CFI)
   check_image_observer(runtime, path);
   check_private_key_scope(runtime, directory);
+  check_deferred_init(runtime, directory);
   options.backend = YUKILINKER_C_BACKEND_PRIVATE;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   assert(fd >= 0);
