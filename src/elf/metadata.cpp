@@ -1004,8 +1004,7 @@ uint32_t sysv_name_hash(const char* name) {
 
 // Bionic's find_verdef_version_index: the index of the definition named version, or 1 (global)
 // when the image defines no such version.
-unsigned defined_version_index(ImageState* image, const char* version) {
-  const auto& symbols = image->symbols;
+unsigned defined_version_index(const DynamicSymbols& symbols, const char* version) {
   if (!symbols.definition_slots) return 1;
   const size_t mask = symbols.definition_slot_mask;
   for (size_t slot = gnu_name_hash(version) & mask;; slot = (slot + 1) & mask) {
@@ -1015,38 +1014,28 @@ unsigned defined_version_index(ImageState* image, const char* version) {
   }
 }
 
-}  // namespace
-
-// Bionic's dlsym still finds an image while dlclose runs its destructors, until soinfo_unload
-// removes it. retiring admits a non-TLS symbol of an image this thread's collection is retiring;
-// a TLS one would pin it again (tls_users).
-bool eligible_symbol(ImageState* image, size_t index, const char* name, const char* version,
-                     bool external, bool retiring) {
-  const auto& symbol = image->symbols.entries[index];
+bool matches_definition(const DynamicSymbols& symbols, size_t index, const char* name,
+                        const char* version, bool external, bool include_tls) {
+  const auto& symbol = symbols.entries[index];
   const auto binding = ELF64_ST_BIND(symbol.st_info);
   const auto visibility = (symbol.st_other & 3);
-  const bool visible =
-      accessible_image(image) ||
-      (retiring && ELF64_ST_TYPE(symbol.st_info) != STT_TLS && retiring_here(image));
-  if (!visible || symbol.st_shndx == SHN_UNDEF || !symbol_name_valid(image->symbols, symbol) ||
-      strcmp(image->symbols.strings + symbol.st_name, name) != 0 ||
+  if (symbol.st_shndx == SHN_UNDEF || (!include_tls && ELF64_ST_TYPE(symbol.st_info) == STT_TLS) ||
+      !symbol_name_valid(symbols, symbol) || strcmp(symbols.strings + symbol.st_name, name) != 0 ||
       (external && ((binding != STB_GLOBAL && binding != STB_WEAK) || visibility == STV_HIDDEN ||
                     visibility == STV_INTERNAL)))
     return false;
   // Bionic's check_symbol_version: without a version table every request matches.
-  const auto* versions = image->symbols.versions;
+  const auto* versions = symbols.versions;
   if (!versions) return true;
   if (!version) return !(versions[index] & 0x8000);
-  return (versions[index] & 0x7fff) == defined_version_index(image, version);
+  return (versions[index] & 0x7fff) == defined_version_index(symbols, version);
 }
 
 // A name reaches a symbol only through the image's own hash table, as in the system linker: the GNU
 // table when there is one (its bloom filter, then the bucket's chain, whose entries carry the
 // name's hash), else the SysV table. establish_symbol_count validated both tables' bounds.
-const ElfW(Sym) * find_defined_symbol(ImageState* image, const char* name, const char* version,
-                                      bool external, bool retiring) {
-  if (!image || !name) return nullptr;
-  const auto& symbols = image->symbols;
+const ElfW(Sym) * find_elf_definition(const DynamicSymbols& symbols, const char* name,
+                                      const char* version, bool external, bool include_tls) {
   if (const uint32_t* table = symbols.gnu_hash) {
     constexpr uint32_t kBloomBits = sizeof(ElfW(Addr)) * 8;
     const uint32_t bucket_count = table[0];
@@ -1063,7 +1052,7 @@ const ElfW(Sym) * find_defined_symbol(ImageState* image, const char* name, const
     for (; index < symbols.count; ++index) {
       const uint32_t chain = chains[index - first_hashed];
       if (((chain ^ hash) >> 1) == 0 &&
-          eligible_symbol(image, index, name, version, external, retiring))
+          matches_definition(symbols, index, name, version, external, include_tls))
         return &symbols.entries[index];
       if ((chain & 1) != 0) break;
     }
@@ -1074,10 +1063,27 @@ const ElfW(Sym) * find_defined_symbol(ImageState* image, const char* name, const
     const uint32_t* chains = buckets + table[0];
     for (size_t index = buckets[sysv_name_hash(name) % table[0]];
          index != 0 && index < symbols.count; index = chains[index])
-      if (eligible_symbol(image, index, name, version, external, retiring))
+      if (matches_definition(symbols, index, name, version, external, include_tls))
         return &symbols.entries[index];
   }
   return nullptr;
+}
+
+}  // namespace
+
+#if YUKILINKER_FULL
+bool has_exported_symbol(const ImageState& image, const char* name, const char* version) {
+  return !image.releasing && find_elf_definition(image.symbols, name, version, true, true);
+}
+#endif
+
+const ElfW(Sym) * find_defined_symbol(ImageState* image, const char* name, const char* version,
+                                      bool external, bool retiring) {
+  if (!image || !name) return nullptr;
+  const bool accessible = accessible_image(image);
+  if (!accessible && !(retiring && retiring_here(image))) return nullptr;
+  // A finalizer can still resolve non-TLS definitions. A TLS lookup would pin the image again.
+  return find_elf_definition(image->symbols, name, version, external, accessible);
 }
 
 const ElfW(Sym) * symbol_at(const ImageState* image, uint32_t index) {

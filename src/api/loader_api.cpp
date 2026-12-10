@@ -27,6 +27,7 @@ constexpr uint32_t kSupportedOpenFlags =
 
 #if YUKILINKER_FULL
 void publish_refusal(const yukilinker_c_error_detail& error, const OperationRefusal& refusal);
+void* module_dl_symbol(const ImageState* caller, const char* name, const char* version);
 
 // A missing unversioned import may have been supplied by Core itself during relocation.
 void supply_missing_emutls(SymbolTarget& target, const ImageState* image, const char* name,
@@ -390,14 +391,23 @@ LookupValue lookup_locked(void* handle, const char* name, const char* version, I
   SymbolTarget target;
 #if YUKILINKER_FULL
   if (caller && pseudo_handle(handle)) {
+    void* replacement = nullptr;
     if (strcmp(name, arch::kTlsGetAddr) == 0) {
       // The module IDs in a PRIVATE caller belong to this Core.
+      replacement = module_api_symbol(caller, name);
+    } else if (handle == RTLD_DEFAULT && !caller->host) {
+      // A matching export in the caller participates in normal RTLD_DEFAULT scope order.
+      // Other libdl names use the caller binding of an undefined import.
+      void* entry = module_dl_symbol(caller, name, version);
+      if (entry && !has_exported_symbol(*caller, name, version)) replacement = entry;
+    }
+    if (replacement) {
       if (caller->releasing) {
         fail(YUKILINKER_C_BUSY, YUKILINKER_C_RETIREMENT, name, version);
         return result;
       }
       caller->binds_core_wrapper = true;
-      result.address = module_api_symbol(name);
+      result.address = replacement;
       result.found = 1;
       return result;
     }
@@ -1439,19 +1449,26 @@ void* module_lookup_body(ImageState* caller, void* handle, const char* name, con
 
 #if defined(YUKILINKER_RUNTIME)
 
-// The image a caller stub names, by its generation: any registered one, as caller_image takes any
-// registered image the return address lies in (a destructor of a Closing image is a caller too;
-// the open or lookup then applies its own rules). Once the image is unregistered, null with a
-// dlerror saying the caller is gone. Never the host's path: a stub's caller is a namespace image,
-// which must not reach the system's global group by a fallback.
+// A Closing image can use its stubs from its destructors. The release seal is set before
+// unmap and stays set while system dependency callbacks can still find the generation.
 ImageState* stub_caller(uintptr_t binding) {
   ImageState* image = image_by_generation(caller_stub_generation(binding));
-  if (image) return image;
-  yukilinker_c_error_detail retired{};
-  retired.code = YUKILINKER_C_INVALID_HANDLE;
-  retired.stage = YUKILINKER_C_RETIREMENT;
-  (void)snprintf(retired.symbol, sizeof(retired.symbol), "%s", "caller image retired");
-  set_dl_error(retired);
+  if (image && !image->releasing) return image;
+  yukilinker_c_error_detail error{};
+  error.stage = YUKILINKER_C_RETIREMENT;
+  if (image && !image->mapping_released) {
+    error.code = YUKILINKER_C_BUSY;
+  } else {
+    error.code = YUKILINKER_C_INVALID_HANDLE;
+    (void)snprintf(error.symbol, sizeof(error.symbol), "%s", "caller image retired");
+  }
+  set_dl_error(error);
+  return nullptr;
+}
+
+// stub_caller set dlerror before the open or lookup could enter its normal PrivateCall.
+void* finish_rejected_dl_call() {
+  PrivateCall{}.end(false);
   return nullptr;
 }
 
@@ -1464,7 +1481,7 @@ extern "C" void* yuki_caller_dlopen_from(const char* name, int flags, uintptr_t 
   OperationGuard operation;
   ImageState* caller = stub_caller(binding);
   CallerCall call(caller);
-  return caller ? module_open_for(caller, name, flags) : nullptr;
+  return caller ? module_open_for(caller, name, flags) : finish_rejected_dl_call();
 }
 
 extern "C" void* yuki_caller_android_dlopen_ext_from(const char* name, int flags,
@@ -1473,14 +1490,14 @@ extern "C" void* yuki_caller_android_dlopen_ext_from(const char* name, int flags
   OperationGuard operation;
   ImageState* caller = stub_caller(binding);
   CallerCall call(caller);
-  return caller ? android_dlopen_ext_for(caller, name, flags, ext) : nullptr;
+  return caller ? android_dlopen_ext_for(caller, name, flags, ext) : finish_rejected_dl_call();
 }
 
 extern "C" void* yuki_caller_dlsym_from(void* handle, const char* name, uintptr_t binding) {
   OperationGuard operation;
   ImageState* caller = stub_caller(binding);
   CallerCall call(caller);
-  return caller ? module_lookup_for(caller, handle, name, nullptr) : nullptr;
+  return caller ? module_lookup_for(caller, handle, name, nullptr) : finish_rejected_dl_call();
 }
 
 extern "C" void* yuki_caller_dlvsym_from(void* handle, const char* name, const char* version,
@@ -1488,7 +1505,7 @@ extern "C" void* yuki_caller_dlvsym_from(void* handle, const char* name, const c
   OperationGuard operation;
   ImageState* caller = stub_caller(binding);
   CallerCall call(caller);
-  return caller ? module_lookup_for(caller, handle, name, version) : nullptr;
+  return caller ? module_lookup_for(caller, handle, name, version) : finish_rejected_dl_call();
 }
 
 extern "C" int yuki_caller_dl_iterate_phdr_from(PrivateDlIterateCallback callback, void* user,
@@ -1658,22 +1675,16 @@ int module_dladdr(const void* address, Dl_info* info) {
   }
   return 1;
 }
-#endif
 
-void* module_api_symbol_impl(const char* name) {
-  if (strcmp(name, "__cxa_atexit") == 0) return reinterpret_cast<void*>(module_cxa_atexit);
-  if (strcmp(name, "__cxa_finalize") == 0) return reinterpret_cast<void*>(module_cxa_finalize);
-  if (strcmp(name, "__cxa_thread_atexit_impl") == 0 || strcmp(name, "__cxa_thread_atexit") == 0)
-    return reinterpret_cast<void*>(module_thread_atexit);
-#if YUKILINKER_FULL
-  if (strcmp(name, arch::kTlsGetAddr) == 0) {
-#if defined(__i386__)
-    return reinterpret_cast<void*>(yuki_tls_get_addr_i386);
-#else
-    return reinterpret_cast<void*>(yuki_tls_get_addr);
-#endif
+void* module_dl_symbol(const ImageState* caller, const char* name, const char* version) {
+  if (version) {
+    // Android libdl exports dlvsym at LIBC_N and the other wrapped functions at LIBC.
+    const char* abi = strcmp(name, "dlvsym") == 0 ? "LIBC_N" : "LIBC";
+    if (strcmp(version, abi) != 0) return nullptr;
   }
-  if (strcmp(name, "fork") == 0) return reinterpret_cast<void*>(module_fork);
+#if defined(YUKILINKER_RUNTIME)
+  if (void* stub = caller_stub_for(caller, name)) return stub;
+#endif
   if (strcmp(name, "dlopen") == 0) return reinterpret_cast<void*>(module_dlopen);
   if (strcmp(name, "android_dlopen_ext") == 0)
     return reinterpret_cast<void*>(module_android_dlopen_ext);
@@ -1687,13 +1698,32 @@ void* module_api_symbol_impl(const char* name) {
   if (strcmp(name, "dl_unwind_find_exidx") == 0)
     return reinterpret_cast<void*>(module_dl_unwind_find_exidx);
 #endif
-#endif
   return nullptr;
 }
+#endif  // #if YUKILINKER_FULL
 
 }  // namespace
 
-void* module_api_symbol(const char* name) { return module_api_symbol_impl(name); }
+void* module_api_symbol(const ImageState* image, const char* name) {
+  if (strcmp(name, "__cxa_atexit") == 0) return reinterpret_cast<void*>(module_cxa_atexit);
+  if (strcmp(name, "__cxa_finalize") == 0) return reinterpret_cast<void*>(module_cxa_finalize);
+  if (strcmp(name, "__cxa_thread_atexit_impl") == 0 || strcmp(name, "__cxa_thread_atexit") == 0)
+    return reinterpret_cast<void*>(module_thread_atexit);
+#if YUKILINKER_FULL
+  if (strcmp(name, arch::kTlsGetAddr) == 0) {
+#if defined(__i386__)
+    return reinterpret_cast<void*>(yuki_tls_get_addr_i386);
+#else
+    return reinterpret_cast<void*>(yuki_tls_get_addr);
+#endif
+  }
+  if (strcmp(name, "fork") == 0) return reinterpret_cast<void*>(module_fork);
+  return module_dl_symbol(image, name, nullptr);
+#else
+  (void)image;
+  return nullptr;
+#endif
+}
 
 int runtime_try_shutdown(yukilinker_c_error_detail* error) {
   OperationGuard operation;

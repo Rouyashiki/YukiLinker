@@ -5,7 +5,6 @@
 #include "../internal/relocation_targets.hpp"
 #include "../internal/runtime_model.hpp"
 #if defined(YUKILINKER_RUNTIME)
-#include "../internal/caller_stubs.hpp"
 #include "../internal/host_imports.hpp"
 #endif
 
@@ -307,12 +306,8 @@ SymbolTarget symbol_target(ImageState* image, uint32_t index, uint32_t relocatio
   if (symbol->st_shndx == SHN_UNDEF) {
     // A trusted image binds to the system, but its TLS references resolve only to private
     // images, so the module ids it hands __tls_get_addr are the runtime's.
-#if defined(YUKILINKER_RUNTIME)
-    // An image of a managed namespace calls these through its own stubs, which name it.
-    if (void* stub = caller_stub_for(image, name)) return {nullptr, nullptr, stub, true};
-#endif
     if (!image->host || strcmp(name, arch::kTlsGetAddr) == 0)
-      if (void* replacement = module_api_symbol(name)) {
+      if (void* replacement = module_api_symbol(image, name)) {
 #if YUKILINKER_FULL
         image->binds_core_wrapper = true;
 #endif

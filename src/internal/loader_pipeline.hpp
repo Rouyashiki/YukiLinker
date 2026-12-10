@@ -25,6 +25,8 @@ bool establish_symbol_count(ImageState* image, const DynamicParse& parse);
 bool validate_versions(ImageState* image);
 #if YUKILINKER_FULL
 bool rebindable_emutls_accessor(const ImageState* image, const ElfW(Sym) & symbol);
+// An export controls caller-stub routing even while only the loading thread can resolve the image.
+bool has_exported_symbol(const ImageState& image, const char* name, const char* version);
 #endif
 // Classifies emutls accessors and controls. Returns the first symbol that needs a system runtime
 // ("" for an unreadable name), or null.
@@ -98,7 +100,7 @@ bool prepare_memtag_globals(ImageState* image);
 uintptr_t apply_memtag_global_tag(const ImageState* provider, uintptr_t probe_address,
                                   uintptr_t untagged_address);
 void discard_deferred_relocations(ImageState* image);
-void* module_api_symbol(const char* name);
+void* module_api_symbol(const ImageState* image, const char* name);
 int module_thread_atexit(void (*function)(void*), void* argument, void* dso);
 
 void release_failed_image(ImageState* image);

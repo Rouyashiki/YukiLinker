@@ -38,6 +38,7 @@ static void child(void) {
 }
 
 int* module_slot(void) { return &module_value; }
+__typeof__(&dlsym) module_get_dlsym(void) { return dlsym; }
 static void finish_cookie(void* unused) {
   (void)unused;
   close_step(2);

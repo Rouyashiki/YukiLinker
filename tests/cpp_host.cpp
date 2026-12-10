@@ -54,6 +54,33 @@ static_assert(!std::is_copy_constructible_v<yukilinker::Module>);
 static_assert(!std::is_move_assignable_v<yukilinker::Module>);
 static_assert(!std::is_move_assignable_v<yukilinker::Runtime>);
 
+constexpr yukilinker_c_host_import kRefusedImport{sizeof(yukilinker_c_host_import), 0,
+                                                  "libpremap_track.so", "fixture_host_absolute"};
+
+struct LookupOnDependencyClose {
+  decltype(&dlsym) lookup = nullptr;
+  decltype(&dlerror) error = nullptr;
+  void* libdl = nullptr;
+  yukilinker_c_runtime* runtime = nullptr;
+  decltype(&dlsym) live_lookup = nullptr;
+
+  template <typename Call>
+  void check_retired(Call call) const {
+    assert(!live_lookup(RTLD_DEFAULT, kRefusedImport.symbols));
+    yukilinker_c_host_import_refusal refusal{};
+    refusal.size = sizeof(refusal);
+    assert(yukilinker_c_query_host_import_refusal(runtime, &refusal) == YUKILINKER_C_OK &&
+           !strcmp(refusal.library, kRefusedImport.library) &&
+           !strcmp(refusal.symbol, kRefusedImport.symbols));
+    (void)error();
+    assert(!call());
+    const char* message = error();
+    assert(message && strstr(message, "caller image retired"));
+    assert(yukilinker_c_query_host_import_refusal(runtime, &refusal) ==
+           YUKILINKER_C_DEPENDENCY_MISSING);
+  }
+};
+
 #if !defined(YUKILINKER_TEST_CFI)
 namespace {
 using Slot = int* (*)();
@@ -1488,6 +1515,128 @@ void exercise_emutls(yukilinker::Runtime& runtime, const char* directory) {
 }
 }  // namespace
 
+void check_default_dl_lookup(yukilinker::Runtime& runtime, const char* directory,
+                             const yukilinker::OpenOptions& scoped,
+                             LookupOnDependencyClose& on_close) {
+  char path[4096], export_path[4096];
+  snprintf(path, sizeof(path), "%s/liblinker_lifecycle.so", directory);
+  snprintf(export_path, sizeof(export_path), "%s/libdl_export.so", directory);
+  void* libdl = dlopen("libdl.so", RTLD_NOW | RTLD_NOLOAD);
+  assert(libdl);
+  const char* const names[] = {
+      "dlopen",
+      "android_dlopen_ext",
+      "dlsym",
+      "dlvsym",
+      "dl_iterate_phdr",
+      "dlclose",
+      "dlerror",
+      "dladdr",
+#if defined(__arm__)
+      "dl_unwind_find_exidx",
+#endif
+  };
+  using GetLookup = decltype (&dlsym) (*)();
+  // A live caller in a separate namespace supplies an actual host import refusal on demand.
+  void* provider = dlopen(kRefusedImport.library, RTLD_NOW | RTLD_LOCAL);
+  auto scope = runtime.namespace_create();
+  assert(provider && scope && scope.import(kRefusedImport) == yukilinker::Code::Ok &&
+         dlclose(provider) == 0);
+  assert(scope.link(nullptr, YUKILINKER_C_NAMESPACE_LINK_SYSTEM |
+                                 YUKILINKER_C_NAMESPACE_LINK_ALL) == yukilinker::Code::Ok);
+  yukilinker::OpenOptions import_options;
+  import_options.native.namespace_scope = scope.native_handle();
+  auto live = runtime.open_path(path, import_options);
+  assert(live);
+  const auto live_getter = live.value.symbol<GetLookup>("module_get_dlsym");
+  assert(live_getter);
+  const auto live_lookup = live_getter.value();
+  for (const auto& options : {yukilinker::OpenOptions{}, scoped}) {
+    auto caller = runtime.open_path(path, options);
+    assert(caller);
+    const auto getter = caller.value.symbol<GetLookup>("module_get_dlsym");
+    assert(getter);
+    const auto lookup = getter.value();
+    const auto open = reinterpret_cast<decltype(&dlopen)>(lookup(RTLD_DEFAULT, "dlopen"));
+    const auto ext =
+        reinterpret_cast<decltype(&android_dlopen_ext)>(lookup(RTLD_DEFAULT, "android_dlopen_ext"));
+    const auto close = reinterpret_cast<decltype(&dlclose)>(lookup(RTLD_DEFAULT, "dlclose"));
+    const auto error = reinterpret_cast<decltype(&dlerror)>(lookup(RTLD_DEFAULT, "dlerror"));
+    const auto versioned = reinterpret_cast<decltype(&dlvsym)>(lookup(RTLD_DEFAULT, "dlvsym"));
+    assert(open && ext && close && error && versioned);
+    // The host invokes the returned functions. Only the caller's stubs can reopen its PRIVATE copy.
+    const int flags = RTLD_NOW | RTLD_NOLOAD;
+    for (void* handle : {open(path, flags), ext(path, flags, nullptr)}) {
+      assert(handle && lookup(handle, "module_get_dlsym") == reinterpret_cast<void*>(getter.value));
+      assert(lookup(handle, "dlopen") == dlsym(libdl, "dlopen") && close(handle) == 0);
+    }
+    for (const char* name : names) {
+      void* entry = lookup(RTLD_DEFAULT, name);
+      void* native = dlsym(libdl, name);
+      assert(entry && native && entry != native);
+      const char* version = strcmp(name, "dlvsym") == 0 ? "LIBC_N" : "LIBC";
+      assert(versioned(RTLD_DEFAULT, name, version) == entry);
+      // The system-loaded test Core's host exports an unversioned dlclose in its global scope.
+      void* other =
+          options.native.namespace_scope ? nullptr : dlvsym(RTLD_DEFAULT, name, "MISSING_VERSION");
+      assert(versioned(RTLD_DEFAULT, name, "MISSING_VERSION") == other);
+      if (!other) assert(error());
+      assert(lookup(RTLD_NEXT, name) == native && lookup(libdl, name) == native);
+    }
+    on_close = {reinterpret_cast<decltype(&dlsym)>(lookup(RTLD_DEFAULT, "dlsym")), error, libdl,
+                runtime.native_handle(), live_lookup};
+    assert(on_close.lookup == lookup);
+    assert(caller.value.close().private_mapping_unmapped() && !on_close.lookup);
+    // The host still holds libdl, so a Bionic fallback would successfully reopen it.
+    on_close.check_retired([&] { return open("libdl.so", flags); });
+    on_close.check_retired([&] { return ext("libdl.so", flags, nullptr); });
+    on_close.check_retired([&] { return versioned(RTLD_DEFAULT, "dlopen", "LIBC"); });
+
+    auto exporter = runtime.open_path(export_path, options);
+    assert(exporter);
+    const auto own = exporter.value.symbol<void*>("dlopen", "FIXTURE_DL");
+    const auto check = exporter.value.symbol<void (*)(void*, void*)>("fixture_check_dlopen");
+    assert(own && check);
+    check.value(own.value, dlsym(libdl, "dlopen"));
+    assert(exporter.value.close().private_mapping_unmapped());
+  }
+  on_close = {};
+  assert(live.value.close().private_mapping_unmapped());
+
+  // Each constructor joins a worker while its own image is still initializing. Only the
+  // second worker has a ready private global from which to resolve these exports.
+  char global_path[4096];
+  snprintf(global_path, sizeof(global_path), "%s/libdl_export_global.so", directory);
+  auto global_options = import_options;
+  global_options.native.flags |= RTLD_GLOBAL;
+  auto global = runtime.open_path(global_path, global_options);
+  auto local = runtime.open_path(export_path, import_options);
+  assert(global && local);
+  const auto global_open = global.value.symbol<void*>("dlopen", "FIXTURE_DL");
+  const auto local_open = local.value.symbol<void*>("dlopen", "FIXTURE_DL");
+  const auto global_ext = global.value.symbol<void*>("android_dlopen_ext", "LIBC");
+  const auto local_ext = local.value.symbol<void*>("android_dlopen_ext", "LIBC");
+  assert(global_open && local_open && global_open.value != local_open.value);
+  assert(global_ext && local_ext && global_ext.value != local_ext.value);
+  using CheckInit = void (*)(void*, void*);
+  const auto local_check = local.value.symbol<CheckInit>("fixture_check_init_lookup");
+  const auto global_check = global.value.symbol<CheckInit>("fixture_check_init_lookup");
+  assert(local_check && global_check);
+  local_check.value(global_open.value, global_ext.value);
+  global_check.value(dlsym(libdl, "dlopen"), dlsym(libdl, "android_dlopen_ext"));
+  assert(local.value.close().private_mapping_unmapped() && global.value.close().handle_valid());
+  assert(scope.destroy() == yukilinker::Code::Ok && !global.value.close().handle_valid());
+
+  yukilinker::OpenOptions trusted;
+  trusted.native.trusted_runtime = 1;
+  auto caller = runtime.open_path(path, trusted);
+  assert(caller);
+  const auto getter = caller.value.symbol<GetLookup>("module_get_dlsym");
+  assert(getter && reinterpret_cast<void*>(getter.value()) == dlsym(libdl, "dlsym"));
+  assert(caller.value.close().private_mapping_unmapped() && dlclose(libdl) == 0);
+  puts("PASS private RTLD_DEFAULT libdl lookups");
+}
+
 void exercise_lifecycle(yukilinker::Runtime& runtime, const char* directory) {
   char path[4096];
   snprintf(path, sizeof(path), "%s/liblinker_lifecycle.so", directory);
@@ -1941,6 +2090,15 @@ struct KeyWrite {
 KeyWrite* retiring_key;
 void log_unreleased(void*, uint32_t, const char*, size_t) { ++diagnostics; }
 int close_dependency(void* user, void* dependency) {
+  auto& on_close = *static_cast<LookupOnDependencyClose*>(user);
+  if (on_close.lookup) {
+    // The caller has been unmapped, but its generation still owns this dependency.
+    const auto lookup = std::exchange(on_close.lookup, nullptr);
+    run_on_worker([&] {
+      void* const handles[] = {on_close.libdl, RTLD_DEFAULT};
+      for (void* handle : handles) on_close.check_retired([&] { return lookup(handle, "dlopen"); });
+    });
+  }
   if (retiring_key) {
     // The owner's mapping is gone, but the writer is a separately held PRIVATE module.
     auto* write = retiring_key;
@@ -2332,6 +2490,8 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
   char path[4096];
   snprintf(path, sizeof(path), "%s/liblinker_module.so", directory);
   auto services = test_host_services();
+  LookupOnDependencyClose on_close;
+  services.user = &on_close;
 #if !defined(YUKILINKER_TEST_CFI)
   // Bionic calls prepare handlers in reverse registration order.
   assert(pthread_atfork(prepare_thread_local, nullptr, child_thread_local) == 0);
@@ -2405,6 +2565,7 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
                                  YUKILINKER_C_NAMESPACE_LINK_ALL) == yukilinker::Code::Ok);
   yukilinker::OpenOptions options;
   options.native.namespace_scope = scope.native_handle();
+  check_default_dl_lookup(runtime, directory, options, on_close);
   auto opened = runtime.open_path(path, options);
   if (!opened)
     fprintf(stderr, "open failed %u/%u %s %s\n", opened.error.native.detail.code,

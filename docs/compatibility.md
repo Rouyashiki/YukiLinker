@@ -13,6 +13,17 @@ supported dynamic TLS. SYSTEM delegates loading and symbol resolution to
 HostServices and Bionic. Use SYSTEM for a component closure sharing Bionic TLS,
 libc++, cross-DSO exceptions or CFI.
 
+For libdl functions wrapped by PRIVATE, an ordinary module's `RTLD_DEFAULT`
+lookup follows normal ELF scope order when the caller exports a definition
+matching the requested name and version. During initialization, a constructor's
+worker thread skips the initializing image and can resolve an earlier ready
+global definition. When the caller lacks a matching export, `dlsym` and a
+`dlvsym` request for the public Android version select the same entry as a
+direct import. A saved `dlopen` or `android_dlopen_ext` stub retains its originating
+module's context even when another image calls it. After the module is unmapped,
+its caller stubs report `caller image retired`, including during system dependency cleanup.
+`RTLD_NEXT` starts after the caller, and explicit handles search their own scope.
+
 The host coordinates code-pointer lifetime, thread exit, callbacks and Core
 retirement. PRIVATE call barriers contain escaping exceptions where required by
 the ABI. C API callbacks must obey their declared signatures.

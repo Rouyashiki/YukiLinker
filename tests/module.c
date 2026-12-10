@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
+#include <android/dlext.h>
+#include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -29,6 +31,57 @@ extern int (*fixture_key_provider(void))(pthread_key_t);
 int fixture_key_bindings(void) {
   return pthread_key_delete == fixture_key_provider() && !pthread_key_create &&
          !pthread_setspecific;
+}
+#elif defined(DL_EXPORT_FIXTURE)
+void* dlopen(const char* name, int flags) {
+  (void)name;
+  (void)flags;
+  return NULL;
+}
+
+void* android_dlopen_ext(const char* name, int flags, const android_dlextinfo* info) {
+  (void)info;
+  return dlopen(name, flags);
+}
+
+static void* init_open;
+static void* init_ext;
+
+static void* lookup_from_worker(void* unused) {
+  (void)unused;
+  init_open = dlsym(RTLD_DEFAULT, "dlopen");
+  init_ext = dlvsym(RTLD_DEFAULT, "android_dlopen_ext", "LIBC");
+  assert(dlsym(RTLD_DEFAULT, "dlsym") == (void*)dlsym);
+  return dlvsym(RTLD_DEFAULT, "dlopen", "LIBC");
+}
+
+__attribute__((constructor)) static void lookup_during_init(void) {
+  pthread_t worker;
+  void* standard = NULL;
+  assert(pthread_create(&worker, NULL, lookup_from_worker, NULL) == 0);
+  assert(pthread_join(worker, &standard) == 0);
+  assert(standard && standard == dlvsym(RTLD_DEFAULT, "dlopen", "LIBC"));
+}
+
+void fixture_check_init_lookup(void* expected_open, void* expected_ext) {
+  assert(init_open == expected_open);
+  assert(init_ext == expected_ext);
+}
+
+__attribute__((destructor)) static void check_dlopen_during_fini(void) {
+  assert(dlsym(RTLD_DEFAULT, "dlopen") == (void*)dlopen);
+}
+
+void fixture_check_dlopen(void* exported, void* native) {
+  assert(exported == (void*)dlopen && native && native != exported);
+  assert(dlsym(RTLD_DEFAULT, "dlopen") == exported);
+  assert(dlvsym(RTLD_DEFAULT, "dlopen", "FIXTURE_DL") == exported);
+  // This image exports dlopen only at FIXTURE_DL. LIBC still names its caller-bound stub.
+  void* standard = dlvsym(RTLD_DEFAULT, "dlopen", "LIBC");
+  assert(standard && standard != exported && standard != native);
+  assert(dlsym(RTLD_NEXT, "dlopen") == native);
+  assert(dlsym(RTLD_DEFAULT, "android_dlopen_ext") == (void*)android_dlopen_ext);
+  assert(dlvsym(RTLD_DEFAULT, "android_dlopen_ext", "LIBC") == (void*)android_dlopen_ext);
 }
 #elif defined(MEMTAG_FIXTURE)
 __attribute__((visibility("default"), aligned(16))) int memtag_exported_box[4] = {10, 20, 30, 40};
