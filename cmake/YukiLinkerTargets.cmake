@@ -83,8 +83,10 @@ set(YUKILINKER_RUNTIME_SOURCES
 # The two integration routes use exactly the same source list and build settings.
 list(TRANSFORM YUKILINKER_RUNTIME_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 set(YUKILINKER_RUNTIME_DEFINITIONS YUKILINKER_FULL=1 YUKILINKER_RUNTIME=1)
+set(_yl_no_exceptions_options -fno-exceptions
+  "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_LIST_DIR}/../src/no_exceptions.hpp>")
 set(YUKILINKER_RUNTIME_OPTIONS
-  -fPIC -Os -g -fno-exceptions -fno-rtti -fno-stack-protector -fno-c++-static-destructors
+  -fPIC -Os -g ${_yl_no_exceptions_options} -fno-rtti -fno-stack-protector -fno-c++-static-destructors
   -ffunction-sections -fdata-sections -fvisibility=hidden ${YUKILINKER_BRANCH_PROTECTION})
 set(YUKILINKER_RUNTIME_LINK_OPTIONS -Wl,--gc-sections -Wl,--as-needed
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
@@ -127,7 +129,7 @@ if(YUKILINKER_BUILD_BOOTSTRAP)
   target_link_libraries(yukilinker_bootstrap PUBLIC YukiLinker::headers PRIVATE dl)
   target_compile_definitions(yukilinker_bootstrap PRIVATE YUKILINKER_FULL=0 YUKILINKER_BOOTSTRAP=1)
   target_compile_options(yukilinker_bootstrap PRIVATE
-    -fPIC -Os -g -fno-exceptions -fno-rtti -fno-stack-protector -fno-c++-static-destructors
+    -fPIC -Os -g ${_yl_no_exceptions_options} -fno-rtti -fno-stack-protector -fno-c++-static-destructors
     -ffunction-sections -fdata-sections -fvisibility=hidden ${YUKILINKER_BRANCH_PROTECTION})
   target_link_options(yukilinker_bootstrap PRIVATE -nostdlib++ -Wl,--gc-sections -Wl,--as-needed
     -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
