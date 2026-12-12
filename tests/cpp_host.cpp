@@ -2395,6 +2395,77 @@ void exercise_image_observer(yukilinker::Runtime& runtime, const char* path) {
   puts("PASS C++ image observer pre-init, fork inheritance, pre-unmap retention and retirement");
 }
 
+#if defined(YUKILINKER_TEST_RETRY)
+void check_cleanup_retry(yukilinker::Runtime& runtime, const char* directory) {
+  // Throw from the host so the consumer's own exception TLS cannot mask a lost dependency.
+  struct Retry {
+    yukilinker::Module* nested;
+    int calls = 0;
+    int answer = 0;
+    int (*on_exit)(int*) = nullptr;
+    int exits = 0;
+  };
+  const auto fail = [](void* arg) {
+    auto& retry = *static_cast<Retry*>(arg);
+    ++retry.calls;
+    if (retry.nested) assert(retry.nested->close().handle_valid());
+    if (retry.on_exit) assert(!retry.on_exit(&retry.exits));
+    throw 73;
+  };
+  auto context = runtime.context(directory);
+  assert(context);
+  yukilinker::OpenOptions options;
+  options.native.context = context.native_handle();
+  char path[4096];
+  enum class Case { Simple, Nested, RetryWithTls };
+  for (auto mode : {Case::Simple, Case::Nested, Case::RetryWithTls}) {
+    const bool reenter = mode == Case::Nested;
+    const auto before = runtime.stats().value.images;
+    snprintf(path, sizeof(path), "%s/libretry_consumer.so", directory);
+    auto consumer = runtime.open_path(path, options);
+    assert(consumer && runtime.stats().value.images == before + 2);
+    snprintf(path, sizeof(path), "%s/libpremap_track.so", directory);
+    auto other = runtime.open_path(path, options);
+    assert(other);
+    Retry retry{reenter ? &other.value : nullptr};
+    auto arm = consumer.value.symbol<int (*)(int*, void (*)(void*), void*)>("register_cleanup");
+    Retry pinned{nullptr};
+    if (mode == Case::RetryWithTls) {
+      // Exit callbacks run in reverse order. Only the second failure takes a TLS hold.
+      auto on_exit = consumer.value.symbol<int (*)(int*)>("register_thread_cleanup");
+      assert(on_exit);
+      pinned.on_exit = on_exit.value;
+      assert(arm && !arm.value(&pinned.answer, fail, &pinned));
+    }
+    assert(arm && !arm.value(&retry.answer, fail, &retry));
+    auto held = consumer.value.close();
+    assert(held.handle_valid() && held.native.error.detail.cleanup_incomplete &&
+           held.native.error.detail.code == YUKILINKER_C_IO_ERROR);
+    assert(retry.calls == 1 && retry.answer == 0);
+    assert(runtime.stats().value.images == before + (reenter ? 2 : 3));
+    if (mode == Case::RetryWithTls) {
+      run_on_worker([&] {
+        auto failed = consumer.value.close();
+        assert(pinned.calls == 1 && pinned.exits == 0 && pinned.answer == 0);
+        assert(failed.handle_valid() && failed.native.error.detail.cleanup_incomplete &&
+               failed.native.error.detail.code == YUKILINKER_C_IO_ERROR);
+        assert(failed.retention_reasons() & YUKILINKER_C_RETENTION_CLEANUP);
+        assert(failed.retention_reasons() & YUKILINKER_C_RETENTION_PRIVATE_HOLD);
+      });
+      assert(pinned.exits == 1);
+    }
+    auto done = consumer.value.close();
+    assert(!done.handle_valid() && done.private_mapping_unmapped() &&
+           done.native.error.detail.code == YUKILINKER_C_OK);
+    assert(retry.calls == 1 && retry.answer == 42);
+    if (mode == Case::RetryWithTls) assert(pinned.calls == 1 && pinned.answer == 42);
+    assert(!other.value.close().handle_valid() && runtime.stats().value.images == before);
+  }
+  assert(context.destroy());
+  puts("PASS C++ cleanup failure retains dependencies and reports retry failures with TLS holds");
+}
+#endif
+
 void check_key_retirement(yukilinker::Runtime& runtime, const char* directory, bool trusted) {
   yukilinker::OpenOptions options;
   options.native.trusted_runtime = trusted;
@@ -2524,6 +2595,9 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
   return 0;
 #else
   check_signal_mask();
+#if defined(YUKILINKER_TEST_RETRY)
+  check_cleanup_retry(runtime, directory);
+#endif
 #if defined(__riscv) && __riscv_xlen == 64
   exercise_riscv_spill_errors(runtime, directory, fail_mapping);
 #endif

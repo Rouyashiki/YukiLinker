@@ -52,7 +52,7 @@ SoHandle* load_image(int memfd, const char* vma_name, bool file_backed, uint64_t
 bool open_dependencies(ImageState* image, const DynamicParse& parse);
 bool close_dependencies(ImageState* image);
 int open_private_dependency(ImageState* image, const char* name, char* path, size_t capacity,
-                            const char** origin, bool* by_path);
+                            const char** origin, bool* by_path, bool* failed);
 #if YUKILINKER_FULL
 // What a name the requester's namespace could not resolve itself found through its links.
 enum class LinkOutcome {

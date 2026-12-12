@@ -154,7 +154,8 @@ struct Lifecycle {
   // A usual CRT needs one cookie, without a separate allocation. Reentrant or
   // multiple-cookie finalization uses metadata nodes that outlive the mapping.
   DsoCleanup dso_cleanup;
-  uint64_t blocked_cleanup_pass = 0;
+  // A failed step may resume only in a new top-level collection.
+  bool cleanup_blocked = false;
   bool cleanup_record_failed = false;
 };
 

@@ -590,7 +590,7 @@ bool fork_locks_mine() {
 // Takes every lock a fork must not split; false once shutdown has retired the keys.
 bool lock_for_fork(bool handler) {
   operation_lock();
-  if (!g_operation_depth_valid) {
+  if (!operation_depth_valid()) {
     operation_unlock();
     return false;
   }
@@ -619,7 +619,7 @@ void unlock_after_fork(int child);
 void fork_prepare() {
   g_fork_handler_took = false;
   // An explicit bracket of this thread may hold the locks already; its after_fork gives them back.
-  if (!__atomic_load_n(&g_operation_depth_valid, __ATOMIC_ACQUIRE) || fork_locks_mine()) return;
+  if (!operation_depth_valid() || fork_locks_mine()) return;
   g_fork_handler_took = lock_for_fork(true);
 }
 
@@ -637,7 +637,7 @@ void fork_child() {
 void loader_prepare_fork_impl() {
 #if YUKILINKER_FULL
   // Before the keys exist or after shutdown there is nothing for a fork to protect.
-  if (!__atomic_load_n(&g_operation_depth_valid, __ATOMIC_ACQUIRE)) return;
+  if (!operation_depth_valid()) return;
   // Called again by the thread that holds the locks, from a handler inside the fork it bracketed:
   // the matching after_fork gives this call back.
   if (fork_locks_mine()) {
@@ -781,6 +781,7 @@ void unlock_after_fork(int child) {
     __atomic_store_n(&g_active_operations, admissions, __ATOMIC_RELEASE);
     // The threads that waited for the lock are not in the child.
     __atomic_store_n(&g_lock_waiters, size_t{0}, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&g_operation_key_state, kOperationKeyValid, __ATOMIC_RELEASE);
     private_keys_after_fork();
     const uintptr_t child_identity = current_thread_identity(false);
     const pid_t child_tid = gettid();
@@ -1219,7 +1220,17 @@ void* module_open_body(ImageState* caller, const char* name, int flags) {
   char path[4096]{};
   const char* origin = nullptr;
   bool by_path = false;
-  int fd = open_private_dependency(caller, name, path, sizeof(path), &origin, &by_path);
+  bool failed;
+  yukilinker_c_error_detail provider_error{};
+  int fd;
+  {
+    ErrorScope provider_scope(&provider_error);
+    fd = open_private_dependency(caller, name, path, sizeof(path), &origin, &by_path, &failed);
+  }
+  if (failed) {
+    set_dl_error(provider_error);
+    return nullptr;
+  }
   if (fd < 0) {
 #if YUKILINKER_FULL
     const LinkResolution linked = resolve_through_links(caller, name, flags);

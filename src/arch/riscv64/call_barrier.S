@@ -5,21 +5,14 @@
 #error "call_barrier.S is the riscv64 barrier"
 #endif
 
-/*
- * uintptr_t yuki_call_barrier(const void* function, uintptr_t a0, uintptr_t a1, uintptr_t a2)
- * calls function(a0, a1, a2). Its frame names a personality that fails the search phase, so an
- * exception escaping module code ends in std::terminate here instead of unwinding through runtime
- * frames, which have no cleanups. A backtrace still walks through it: _Unwind_Backtrace never calls
- * the personality.
- */
+// ABI trampoline for the exception bridge; unwind through this frame to its catch.
 .text
 .p2align 2
-.hidden yuki_call_barrier
-.global yuki_call_barrier
-.type yuki_call_barrier, %function
-yuki_call_barrier:
+.hidden yuki_call_module_raw
+.global yuki_call_module_raw
+.type yuki_call_module_raw, %function
+yuki_call_module_raw:
 .cfi_startproc
-.cfi_personality 0x1b, yuki_barrier_personality
     addi sp, sp, -16
     .cfi_def_cfa_offset 16
     sd   ra, 8(sp)
@@ -31,6 +24,7 @@ yuki_call_barrier:
     mv   a0, a1
     mv   a1, a2
     mv   a2, a3
+    mv   a3, a4
     jalr ra, 0(t0)
     ld   ra, 8(sp)
     ld   s0, 0(sp)
@@ -40,21 +34,6 @@ yuki_call_barrier:
     .cfi_def_cfa_offset 0
     ret
 .cfi_endproc
-.size yuki_call_barrier, . - yuki_call_barrier
-
-/* (version, actions, ...): the search phase (_UA_SEARCH_PHASE, bit 0) gets _URC_FATAL_PHASE1_ERROR
- * (3), so _Unwind_RaiseException returns and the thrower terminates; a cleanup or forced phase
- * gets _URC_FATAL_PHASE2_ERROR (2). */
-.p2align 2
-.hidden yuki_barrier_personality
-.global yuki_barrier_personality
-.type yuki_barrier_personality, %function
-yuki_barrier_personality:
-.cfi_startproc
-    andi a0, a1, 1
-    addi a0, a0, 2
-    ret
-.cfi_endproc
-.size yuki_barrier_personality, . - yuki_barrier_personality
+.size yuki_call_module_raw, . - yuki_call_module_raw
 
 .section .note.GNU-stack, "", @progbits

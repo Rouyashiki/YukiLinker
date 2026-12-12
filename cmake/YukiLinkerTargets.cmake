@@ -100,14 +100,29 @@ if(YUKILINKER_CFI)
   list(APPEND YUKILINKER_RUNTIME_LINK_OPTIONS -flto -fsanitize=cfi-icall -fsanitize-cfi-cross-dso -fsanitize-trap=cfi-icall)
 endif()
 
-add_library(yukilinker_runtime STATIC ${YUKILINKER_RUNTIME_SOURCES})
+# This is the only runtime C++ translation unit allowed to catch external exceptions.
+# Keep it in a separate object target so archive/bootstrap flags cannot disable its
+# landing pad, and no exception option reaches the consumer's own sources.
+set(YUKILINKER_BRIDGE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/module_exception_bridge.cpp")
+set(YUKILINKER_BRIDGE_OPTIONS ${YUKILINKER_RUNTIME_OPTIONS})
+list(REMOVE_ITEM YUKILINKER_BRIDGE_OPTIONS ${_yl_no_exceptions_options}
+  -flto -fsanitize=cfi-icall -fsanitize-cfi-cross-dso -fsanitize-trap=cfi-icall)
+# A non-LTO object keeps exception landing pads out of the no-exception callers.
+# The final overrides also cover flags supplied by a source consumer's Core target.
+list(APPEND YUKILINKER_BRIDGE_OPTIONS -fno-sanitize=cfi -fno-lto -fexceptions)
+add_library(yukilinker_exception_bridge OBJECT ${YUKILINKER_BRIDGE_SOURCES})
+set_target_properties(yukilinker_exception_bridge PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+target_compile_options(yukilinker_exception_bridge PRIVATE ${YUKILINKER_BRIDGE_OPTIONS})
+
+add_library(yukilinker_runtime STATIC ${YUKILINKER_RUNTIME_SOURCES}
+  $<TARGET_OBJECTS:yukilinker_exception_bridge>)
 add_library(YukiLinker::runtime ALIAS yukilinker_runtime)
 set_target_properties(yukilinker_runtime PROPERTIES
   OUTPUT_NAME "ylrt${YUKILINKER_ABI_SUFFIX}" POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
   INTERFACE_YUKILINKER_RUNTIME_FORM archive)
 set_property(TARGET yukilinker_runtime APPEND PROPERTY COMPATIBLE_INTERFACE_STRING YUKILINKER_RUNTIME_FORM)
-target_link_libraries(yukilinker_runtime PUBLIC YukiLinker::headers PRIVATE dl)
+target_link_libraries(yukilinker_runtime PUBLIC YukiLinker::headers PRIVATE dl c++abi)
 target_compile_definitions(yukilinker_runtime PRIVATE ${YUKILINKER_RUNTIME_DEFINITIONS})
 target_compile_options(yukilinker_runtime PRIVATE ${YUKILINKER_RUNTIME_OPTIONS})
 target_link_options(yukilinker_runtime INTERFACE ${YUKILINKER_RUNTIME_LINK_OPTIONS})
@@ -116,17 +131,25 @@ target_link_options(yukilinker_runtime INTERFACE ${YUKILINKER_RUNTIME_LINK_OPTIO
 foreach(setting SOURCES DEFINITIONS OPTIONS LINK_OPTIONS)
   set_property(GLOBAL PROPERTY YUKILINKER_RUNTIME_${setting} "${YUKILINKER_RUNTIME_${setting}}")
 endforeach()
+foreach(setting SOURCES OPTIONS)
+  set_property(GLOBAL PROPERTY YUKILINKER_BRIDGE_${setting} "${YUKILINKER_BRIDGE_${setting}}")
+endforeach()
 include(${CMAKE_CURRENT_LIST_DIR}/YukiLinkerRuntimeSources.cmake)
 
 if(YUKILINKER_BUILD_BOOTSTRAP)
+  add_library(yukilinker_bootstrap_exception_bridge OBJECT ${YUKILINKER_BRIDGE_SOURCES})
+  set_target_properties(yukilinker_bootstrap_exception_bridge PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION FALSE)
+  target_compile_options(yukilinker_bootstrap_exception_bridge PRIVATE ${YUKILINKER_BRIDGE_OPTIONS})
+  target_compile_definitions(yukilinker_bootstrap_exception_bridge PRIVATE YUKILINKER_BOOTSTRAP_BRIDGE=1)
   add_library(yukilinker_bootstrap SHARED
     src/bootstrap/bootstrap_loader.cpp src/bootstrap/legacy_packet.cpp
-    ${YUKILINKER_LOADER_SOURCES})
+    ${YUKILINKER_LOADER_SOURCES} $<TARGET_OBJECTS:yukilinker_bootstrap_exception_bridge>)
   add_library(YukiLinker::bootstrap ALIAS yukilinker_bootstrap)
   set_target_properties(yukilinker_bootstrap PROPERTIES
     OUTPUT_NAME "yloader${YUKILINKER_ABI_SUFFIX}"
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-  target_link_libraries(yukilinker_bootstrap PUBLIC YukiLinker::headers PRIVATE dl)
+  target_link_libraries(yukilinker_bootstrap PUBLIC YukiLinker::headers PRIVATE dl c++abi)
   target_compile_definitions(yukilinker_bootstrap PRIVATE YUKILINKER_FULL=0 YUKILINKER_BOOTSTRAP=1)
   target_compile_options(yukilinker_bootstrap PRIVATE
     -fPIC -Os -g ${_yl_no_exceptions_options} -fno-rtti -fno-stack-protector -fno-c++-static-destructors

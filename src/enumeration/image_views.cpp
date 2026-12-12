@@ -61,8 +61,15 @@ int api_iterate_images(void* context, yukilinker_c_image_visitor visitor, void* 
   auto* snapshot = new (block) SnapshotGuard(images, count);
   for (size_t i = 0; i < count && !result; ++i) {
     auto info = image_info(images[i]);
-    CallbackGuard callback_scope(images[i]);
-    result = call_module(visitor, &info, user);
+    bool completed;
+    {
+      CallbackGuard callback_scope(images[i]);
+      completed = call_module(visitor, &info, user, &result);
+    }
+    if (!completed) {
+      (void)module_exception(YUKILINKER_C_METADATA);
+      result = -1;
+    }
   }
   snapshot->~SnapshotGuard();
   free(block);

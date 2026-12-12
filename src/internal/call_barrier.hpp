@@ -6,53 +6,62 @@
 #include <cstddef>
 #include <cstdint>
 
-// Forward declaration; the full type is in include/yukilinker.h.
 struct yukilinker_c_image_info;
 
-// src/arch/<abi>/call_barrier.S: calls function(a0, a1, a2). An exception escaping the call ends
-// in std::terminate there: runtime code has no cleanups, so unwinding through it would leave its
-// lock, guards and phases behind.
-extern "C" uintptr_t yuki_call_barrier(const void* function, uintptr_t a0, uintptr_t a1,
-                                       uintptr_t a2);
+// Only the bridge TU has exception cleanups. The result is written on success;
+// an exception never unwinds into a runtime frame compiled without exceptions.
+extern "C" bool yuki_call_barrier(const void* function, uintptr_t a0, uintptr_t a1, uintptr_t a2,
+                                  uintptr_t* result) noexcept;
 
 namespace yukilinker::internal {
 
-// Every call from the runtime into module code goes through one of these.
-inline void call_module(void (*function)()) {
-  (void)yuki_call_barrier(reinterpret_cast<const void*>(function), 0, 0, 0);
+[[nodiscard]] inline bool call_module(void (*function)()) {
+  uintptr_t ignored;
+  return yuki_call_barrier(reinterpret_cast<const void*>(function), 0, 0, 0, &ignored);
 }
 
-inline void call_module(void (*function)(void*), void* argument) {
-  (void)yuki_call_barrier(reinterpret_cast<const void*>(function),
-                          reinterpret_cast<uintptr_t>(argument), 0, 0);
+[[nodiscard]] inline bool call_module(void (*function)(void*), void* argument) {
+  uintptr_t ignored;
+  return yuki_call_barrier(reinterpret_cast<const void*>(function),
+                           reinterpret_cast<uintptr_t>(argument), 0, 0, &ignored);
 }
 
-inline uintptr_t call_module(uintptr_t function, uintptr_t a0, uintptr_t a1) {
-  return yuki_call_barrier(reinterpret_cast<const void*>(function), a0, a1, 0);
+[[nodiscard]] inline bool call_module(uintptr_t function, uintptr_t a0, uintptr_t a1,
+                                      uintptr_t* result) {
+  return yuki_call_barrier(reinterpret_cast<const void*>(function), a0, a1, 0, result);
 }
 
 template <typename Info>
-inline int call_module(int (*function)(Info*, size_t, void*), Info* info, size_t size, void* user) {
-  return static_cast<int>(yuki_call_barrier(reinterpret_cast<const void*>(function),
-                                            reinterpret_cast<uintptr_t>(info), size,
-                                            reinterpret_cast<uintptr_t>(user)));
+[[nodiscard]] inline bool call_module(int (*function)(Info*, size_t, void*), Info* info,
+                                      size_t size, void* user, int* result) {
+  uintptr_t value;
+  if (!yuki_call_barrier(reinterpret_cast<const void*>(function), reinterpret_cast<uintptr_t>(info),
+                         size, reinterpret_cast<uintptr_t>(user), &value))
+    return false;
+  *result = static_cast<int>(value);
+  return true;
 }
 
-// yukilinker_c_dependency_provider: int provider(void* user, const char* requester, const char*
-// name).
-inline int call_module(int (*function)(void*, const char*, const char*), void* user,
-                       const char* requester, const char* name) {
-  return static_cast<int>(
-      yuki_call_barrier(reinterpret_cast<const void*>(function), reinterpret_cast<uintptr_t>(user),
-                        reinterpret_cast<uintptr_t>(requester), reinterpret_cast<uintptr_t>(name)));
+[[nodiscard]] inline bool call_module(int (*function)(void*, const char*, const char*), void* user,
+                                      const char* requester, const char* name, int* result) {
+  uintptr_t value;
+  if (!yuki_call_barrier(reinterpret_cast<const void*>(function), reinterpret_cast<uintptr_t>(user),
+                         reinterpret_cast<uintptr_t>(requester), reinterpret_cast<uintptr_t>(name),
+                         &value))
+    return false;
+  *result = static_cast<int>(value);
+  return true;
 }
 
-// yukilinker_c_image_visitor: int visitor(const yukilinker_c_image_info*, void* user).
-inline int call_module(int (*function)(const yukilinker_c_image_info*, void*),
-                       const yukilinker_c_image_info* info, void* user) {
-  return static_cast<int>(yuki_call_barrier(reinterpret_cast<const void*>(function),
-                                            reinterpret_cast<uintptr_t>(info),
-                                            reinterpret_cast<uintptr_t>(user), 0));
+[[nodiscard]] inline bool call_module(int (*function)(const yukilinker_c_image_info*, void*),
+                                      const yukilinker_c_image_info* info, void* user,
+                                      int* result) {
+  uintptr_t value;
+  if (!yuki_call_barrier(reinterpret_cast<const void*>(function), reinterpret_cast<uintptr_t>(info),
+                         reinterpret_cast<uintptr_t>(user), 0, &value))
+    return false;
+  *result = static_cast<int>(value);
+  return true;
 }
 
 }  // namespace yukilinker::internal

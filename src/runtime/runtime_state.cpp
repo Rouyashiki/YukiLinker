@@ -64,7 +64,7 @@ pthread_key_t g_snapshot_key;
 pthread_mutex_t g_key_mutex = PTHREAD_MUTEX_INITIALIZER;
 bool g_keys_retired = false;
 bool g_fork_locked = false;
-bool g_operation_depth_valid = false;
+size_t g_operation_key_state = 0;
 size_t g_active_operations = 0;
 size_t g_lock_waiters = 0;
 bool g_runtime_creating = false;

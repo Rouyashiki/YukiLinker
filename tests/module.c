@@ -20,6 +20,20 @@ __attribute__((visibility("default"))) __thread int emutls_runtime_anchor = 1;
 __attribute__((visibility("default"))) int* emutls_runtime_slot(void) {
   return &emutls_runtime_anchor;
 }
+#elif defined(RETRY_CONSUMER)
+extern int module_answer(void);
+extern void* retry_dso __asm__("__dso_handle");
+extern int on_close(void (*)(void*), void*, void*) __asm__("__cxa_atexit");
+extern int on_thread_exit(void (*)(void*), void*, void*) __asm__("__cxa_thread_atexit_impl");
+static void count_thread_exit(void* calls) { ++*(int*)calls; }
+int register_thread_cleanup(int* calls) {
+  return on_thread_exit(count_thread_exit, calls, (void*)&retry_dso);
+}
+static void read_dependency(void* output) { *(int*)output = module_answer(); }
+int register_cleanup(int* output, void (*callback)(void*), void* arg) {
+  return on_close(read_dependency, output, (void*)&retry_dso) ||
+         on_close(callback, arg, (void*)&retry_dso);
+}
 #elif defined(KEY_PROVIDER)
 static int delete_key(pthread_key_t key) { return (int)key; }
 extern __typeof__(delete_key) pthread_key_delete __attribute__((alias("delete_key")));

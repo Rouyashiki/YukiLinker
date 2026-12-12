@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -609,7 +610,7 @@ bool wait_for_thread(pthread_t first, Context* context, ImageState* caller,
   const uintptr_t depth = operation_depth();
   // Without the keys an operation keeps the lock it holds and cannot hand it over; a fork holds
   // the runtime's other locks, which the operation waited for needs.
-  if (!g_operation_depth_valid || depth == 0 || g_fork_locked || inside_host_call()) return false;
+  if (!operation_depth_valid() || depth == 0 || g_fork_locked || inside_host_call()) return false;
   // The waiters form chains, never cycles: one that would end at this thread is refused. A close
   // waiting for a collection is a link too, so a collection that waits for this thread's open
   // is never waited for in turn.
@@ -1183,14 +1184,13 @@ void reach_image(ImageState* image, uint64_t visit) {
 }
 
 // Whether an image the free loop does not free reaches target through load roots and dependency
-// edges: one that is not Closing, or a Closing one a callback pinned again. Its relocated pointers
-// may lead into target, so target stays mapped as long as it does.
+// edges. A suspended finalizer still owns its dependencies even without a reference or TLS pin.
 bool reached_from_kept(const ImageState* target) {
   const uint64_t visit = ++g_graph_visit;
   for (auto* image = g_first_image; image; image = image->next) {
     if (image == target || image->graph_visit == visit ||
-        (image->phase == Phase::Closing && !held_image(image) && !reentry_kept(image) &&
-         !image->observer_kept))
+        (image->phase == Phase::Closing && !image->lifecycle.initialized && !held_image(image) &&
+         !reentry_kept(image) && !image->observer_kept))
       continue;
     reach_image(image, visit);
     if (target->graph_visit == visit) return true;
@@ -1289,7 +1289,7 @@ struct ClosingSet {
 // A metadata page left mapped clears *complete and the pass goes on. A reservation left mapped
 // keeps its image as a dead copy, for a later collection to retry, and the pass goes on with the
 // other images; it then returns false.
-bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
+bool collect_pass(uint64_t first_new, bool first_pass, bool* complete, bool& may_reap_threads) {
   bool unmapped = true;
   // Most collections (a lease, snapshot or close that leaves every image kept) find nothing to
   // retire: an image no root keeps is one that no reference, pin or flag holds itself. Without
@@ -1308,6 +1308,8 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
   if (!candidate) return true;
   {
     for (auto* image = g_first_image; image; image = image->next) {
+      // A nested close requests another pass, not a retry of failed cleanup.
+      if (first_pass) image->lifecycle.cleanup_blocked = false;
       image->marked = false;
       image->observer_kept = false;
       image->pre_unmap_checked = false;
@@ -1315,7 +1317,8 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
     // What holds an image for good, or until its holder lets it go: a reference, a pin, a flag, an
     // open under way, a scope's retirement still ahead of a return-address hold.
     for (auto* image = g_first_image; image; image = image->next)
-      if (image->references || image->snapshot_refs || image->lease_refs ||
+      if (image->lifecycle.cleanup_blocked || image->references || image->snapshot_refs ||
+          image->lease_refs ||
           (!may_reap_threads && (image->tls_users || image->thread_destructors)) ||
           pinned_nodelete(image) || reentry_kept(image) || kept_global(image) ||
           image_loading(image) || image->generation >= first_new)
@@ -1370,14 +1373,20 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
   const auto finalizable = [](const ImageState* image) {
     return image->phase == Phase::Closing && image->lifecycle.initialized &&
            !image->lifecycle.fini_thread && !finalization_held(image) &&
-           image->lifecycle.blocked_cleanup_pass != g_collection_pass;
+           !image->lifecycle.cleanup_blocked;
   };
   ClosingSet closing;
+  const auto finalize = [](ImageState* image) {
+    run_finalizers(image);
+    // Preserve the remaining steps' dependencies before trying the next finalizer,
+    // including when the sorted snapshot could not be allocated.
+    if (image->lifecycle.initialized) mark_image(image);
+  };
   if (closing.build(finalizable)) {
     closing.sort_by_initialization();
     for (size_t i = 0; i < closing.count; ++i) {
       auto* image = image_by_generation(closing.entries[i].generation);
-      if (image && finalizable(image)) run_finalizers(image);
+      if (image && finalizable(image)) finalize(image);
     }
   }
   for (;;) {
@@ -1386,7 +1395,7 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
       if (finalizable(image) && (!last || image->initialization_order > last->initialization_order))
         last = image;
     if (!last) break;
-    run_finalizers(last);
+    finalize(last);
   }
 #if defined(YUKILINKER_RUNTIME)
   if (image_observer_active()) {
@@ -1443,6 +1452,11 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
     if (!image) break;
     image->retire_pending = false;
     if (image->phase == Phase::Closing) {
+      // A failing finalizer can also acquire a TLS hold. Report both on retry.
+      if (image->lifecycle.cleanup_blocked) {
+        *complete = false;
+        unmapped = false;
+      }
       // A callback can admit a new observer while collection temporarily drops
       // the mutation lock. Recheck all external users before freeing metadata.
       if (held_image(image) || reentry_kept(image)) {
@@ -1452,10 +1466,6 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
         // ends only with its scope's retirement.
         keep_callback_image(image);
       } else if (image->observer_kept || image->lifecycle.initialized || reached_from_kept(image)) {
-        if (image->lifecycle.blocked_cleanup_pass == g_collection_pass) {
-          *complete = false;
-          unmapped = false;
-        }
         // Its finalizers have not all run (another run is under way, or one stopped where its
         // thread ended), or a kept image still reaches it, as a dependency or as its load root:
         // it stays mapped with its edges, for the collection that finishes the finalizers, or a
@@ -1502,9 +1512,6 @@ bool collect_pass(uint64_t first_new, bool* complete, bool& may_reap_threads) {
         const bool released = [&] {
           if (image->mapping_released) return true;
 
-          if (image->memory.caller_reserved) {
-          } else {
-          }
           return image->memory.caller_reserved
                      ? mmap(image->memory.reservation, image->memory.span, PROT_NONE,
                             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED
@@ -1619,11 +1626,13 @@ bool collect_images_internal() {
   bool complete = true;
   // A failed unmap ends no pass and drops no request made meanwhile.
   bool unmapped = true;
+  bool first_pass = true;
   do {
     // Each pass clears the request first, so a stale one is never read.
     g_collect_again = false;
     ++g_collection_pass;
-    unmapped &= collect_pass(first_new, &complete, may_reap_threads);
+    unmapped &= collect_pass(first_new, first_pass, &complete, may_reap_threads);
+    first_pass = false;
   } while (g_collect_again);
 #if YUKILINKER_FULL && defined(__riscv) && __riscv_xlen == 64
   unmapped &= rollback_riscv_tlsdesc_spills();
@@ -1638,7 +1647,7 @@ bool retiring_here(const ImageState* image) {
   if (retiring_image(image) && pthread_equal(g_collecting_thread, pthread_self())) return true;
   // Between close attempts, TLS destructors and process-exit finalizers can still use
   // the live dependencies their frames retain, including ones from an earlier load group.
-  if (!image->lifecycle.initialized || !g_operation_depth_valid) return false;
+  if (!image->lifecycle.initialized || !operation_depth_valid()) return false;
   for (auto* frame = static_cast<CallbackGuard*>(pthread_getspecific(g_callback_key)); frame;
        frame = frame->previous) {
     auto* owner = frame->image;
@@ -1772,7 +1781,7 @@ SnapshotGuard* outermost_of(SnapshotGuard* snapshot) {
 
 // This thread's outermost active snapshot, or null.
 SnapshotGuard* outermost_snapshot() {
-  return g_operation_depth_valid
+  return operation_depth_valid()
              ? outermost_of(static_cast<SnapshotGuard*>(pthread_getspecific(g_snapshot_key)))
              : nullptr;
 }
@@ -1886,7 +1895,13 @@ void abandon_operation(void* value) {
   const uintptr_t waits = bits >> kLockWaitShift;
   if (waits != 0) __atomic_sub_fetch(&g_lock_waiters, waits, __ATOMIC_ACQ_REL);
   __atomic_sub_fetch(&g_active_operations, (bits & kDepthMask) + waits, __ATOMIC_ACQ_REL);
-  if (pthread_getspecific(g_callback_key) != nullptr) {
+  void* callback_frame = nullptr;
+  {
+    OperationKeyAccess access;
+    if (!access.entered) return;
+    callback_frame = pthread_getspecific(g_callback_key);
+  }
+  if (callback_frame != nullptr) {
     OperationGuard operation;
     abandon_waits();
     if (g_load_waiters) notify_load_waiters();
@@ -2124,7 +2139,7 @@ bool shutdown() {
 
   // From here on no key is created again, whatever becomes of the rest of shutdown.
   pthread_mutex_lock(&g_key_mutex);
-  g_keys_retired = true;
+  __atomic_store_n(&g_keys_retired, true, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(&g_key_mutex);
   if (__atomic_load_n(&g_thread_tls_key_valid, __ATOMIC_ACQUIRE)) {
     auto* thread = static_cast<ThreadTlsState*>(pthread_getspecific(g_thread_tls_key));
@@ -2137,16 +2152,19 @@ bool shutdown() {
   }
   retire_dl_error_key();
   shutdown_private_keys();
-  if (g_initializing_key_valid) {
-    pthread_key_delete(g_initializing_key);
+  if (__atomic_load_n(&g_initializing_key_valid, __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&g_initializing_key_valid, false, __ATOMIC_RELEASE);
+    pthread_key_delete(g_initializing_key);
   }
-  if (g_operation_depth_valid) {
+  if ((__atomic_fetch_and(&g_operation_key_state, ~kOperationKeyValid, __ATOMIC_ACQ_REL) &
+       kOperationKeyValid) != 0) {
     // initialize_operation_key created all three; valid means none of them failed.
+    while ((__atomic_load_n(&g_operation_key_state, __ATOMIC_ACQUIRE) & ~kOperationKeyValid) != 0) {
+      sched_yield();
+    }
     pthread_key_delete(g_snapshot_key);
     pthread_key_delete(g_callback_key);
     pthread_key_delete(g_operation_depth_key);
-    __atomic_store_n(&g_operation_depth_valid, false, __ATOMIC_RELEASE);
   }
 #endif
   return true;

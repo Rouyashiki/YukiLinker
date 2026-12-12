@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
+#include <android/dlext.h>
 #include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -551,6 +552,81 @@ void isolated(const char* name, F body) {
   fflush(stdout);
   assert(status == 0);
 }
+void check_registered_exception_bridge(bool memfd = false) {
+  void* loader = nullptr;
+  int backing = -1;
+  if (memfd) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/sdk/%s", fixtures, loader_name);
+    const int source = open(path, O_RDONLY | O_CLOEXEC);
+    backing = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC));
+    assert(source >= 0 && backing >= 0);
+    char buffer[4096];
+    ssize_t bytes;
+    while ((bytes = read(source, buffer, sizeof(buffer))) > 0)
+      assert(write(backing, buffer, static_cast<size_t>(bytes)) == bytes);
+    assert(bytes == 0 && close(source) == 0);
+    android_dlextinfo extension{};
+    extension.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_FORCE_LOAD;
+    extension.library_fd = backing;
+    loader = android_dlopen_ext(loader_name, RTLD_NOW | RTLD_LOCAL, &extension);
+  } else {
+    loader = dlopen(loader_name, RTLD_NOW | RTLD_LOCAL);
+  }
+  assert(loader);
+  using Bridge =
+      bool (*)(const void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t*) noexcept;
+  auto bridge = reinterpret_cast<Bridge>(dlsym(loader, "yuki_bootstrap_call_module_v1"));
+  using Retain = void* (*)() noexcept;
+  auto retain = reinterpret_cast<Retain>(dlsym(loader, "yuki_bootstrap_retain_module_bridge_v1"));
+  assert(bridge && retain);
+  Dl_info identity{};
+  assert(dladdr(reinterpret_cast<const void*>(bridge), &identity));
+  if (memfd) assert(identity.dli_fname && strstr(identity.dli_fname, "/memfd: (deleted)"));
+  const auto mapped = [&] {
+    return dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* base) {
+          return info->dlpi_addr == reinterpret_cast<uintptr_t>(base) ? 1 : 0;
+        },
+        identity.dli_fbase);
+  };
+  void* retained = retain();
+  assert(retained &&
+         dlsym(retained, "yuki_bootstrap_call_module_v1") == reinterpret_cast<void*>(bridge));
+  assert(dlclose(loader) == 0 && mapped() == 1);
+  if (backing >= 0) assert(close(backing) == 0);
+  char path[4096];
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions.so", fixtures);
+  void* module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  assert(bridge && module);
+  struct Test {
+    Bridge bridge;
+    void* callback;
+    int cleaned;
+  } test{bridge, dlsym(module, "exception_four"), 0};
+  assert(test.callback);
+  pthread_t thread;
+  const int created = pthread_create(
+      &thread, nullptr,
+      [](void* opaque) -> void* {
+        auto& call = *static_cast<Test*>(opaque);
+        for (uintptr_t action : {0U, 1U, 2U, 0U}) {
+          uintptr_t result = 19;
+          bool completed = call.bridge(call.callback, action, 11, 31,
+                                       reinterpret_cast<uintptr_t>(&call.cleaned), &result);
+          assert(completed == (action != 2));
+          assert(result == (action == 0 ? 42U : action == 1 ? 73U : 19U));
+        }
+        return nullptr;
+      },
+      &test);
+  assert(created == 0);
+  // Both the fixture and broker's static exception ABI may own emutls state.
+  // Keep their code mapped until the throwing thread has drained its callbacks.
+  assert(pthread_join(thread, nullptr) == 0 && test.cleaned == 4);
+  assert(dlclose(module) == 0 && dlclose(retained) == 0 && mapped() == 0);
+}
+
 int system_image(dl_phdr_info* info, size_t, void* value) {
   const auto* name = static_cast<const char*>(value);
   return info->dlpi_name && !strcmp(info->dlpi_name, name);
@@ -581,6 +657,8 @@ int main(int argc, char** argv) {
   }
   assert(argc == 2);
   fixtures = argv[1];
+  isolated("registered_exception_bridge", [] { check_registered_exception_bridge(); });
+  isolated("memfd_exception_bridge", [] { check_registered_exception_bridge(true); });
   isolated("archive", [] { success("archive", BootCase::Success, false, true); });
   isolated("sources", [] { success("sources", BootCase::Success, false, false); });
   isolated("reentry", [] { success("archive", BootCase::Reenter, false, false); });

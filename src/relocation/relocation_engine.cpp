@@ -10,26 +10,31 @@
 
 namespace yukilinker::internal {
 
-uintptr_t invoke_ifunc(ImageState* image, uintptr_t resolver) {
-  CallbackGuard callback_scope(image, CallbackGuard::Code::Image);
+bool invoke_ifunc(ImageState* image, uintptr_t resolver, uintptr_t* result) {
+  bool completed;
+  {
+    CallbackGuard callback_scope(image, CallbackGuard::Code::Image);
 #if defined(__aarch64__)
-  __ifunc_arg_t arguments{};
-  arguments._size = sizeof(arguments);
-  arguments._hwcap = getauxval(AT_HWCAP);
-  arguments._hwcap2 = getauxval(AT_HWCAP2);
-  arguments._size = offsetof(__ifunc_arg_t, _hwcap2) + sizeof(arguments._hwcap2);
-  return call_module(resolver, arguments._hwcap | _IFUNC_ARG_HWCAP,
-                     reinterpret_cast<uintptr_t>(&arguments));
+    __ifunc_arg_t arguments{};
+    arguments._size = sizeof(arguments);
+    arguments._hwcap = getauxval(AT_HWCAP);
+    arguments._hwcap2 = getauxval(AT_HWCAP2);
+    arguments._size = offsetof(__ifunc_arg_t, _hwcap2) + sizeof(arguments._hwcap2);
+    completed = call_module(resolver, arguments._hwcap | _IFUNC_ARG_HWCAP,
+                            reinterpret_cast<uintptr_t>(&arguments), result);
 #elif defined(__arm__)
-  // Bionic's arm32 resolvers take AT_HWCAP.
-  return call_module(resolver, getauxval(AT_HWCAP), 0);
+    // Bionic's arm32 resolvers take AT_HWCAP.
+    completed = call_module(resolver, getauxval(AT_HWCAP), 0, result);
 #elif defined(__riscv) && __riscv_xlen == 64
-  // Bionic's riscv64 resolvers take (AT_HWCAP, __riscv_hwprobe, nullptr).
-  return call_module(resolver, getauxval(AT_HWCAP), reinterpret_cast<uintptr_t>(__riscv_hwprobe));
+    // Bionic's riscv64 resolvers take (AT_HWCAP, __riscv_hwprobe, nullptr).
+    completed = call_module(resolver, getauxval(AT_HWCAP),
+                            reinterpret_cast<uintptr_t>(__riscv_hwprobe), result);
 #else
-  // Bionic's i386 and x86-64 resolvers take no arguments.
-  return call_module(resolver, 0, 0);
+    // Bionic's i386 and x86-64 resolvers take no arguments.
+    completed = call_module(resolver, 0, 0, result);
 #endif  // #if defined(__aarch64__)
+  }
+  return completed || module_exception(YUKILINKER_C_RELOCATIONS);
 }
 
 static SymbolResolution defined_symbol_value(ImageState* image, const ElfW(Sym) & symbol) {
@@ -59,7 +64,7 @@ static SymbolResolution defined_symbol_value(ImageState* image, const ElfW(Sym) 
       return {};
     image->executed = true;
     if (g_operation_error) g_operation_error->execution_started = 1;
-    address = invoke_ifunc(image, address);
+    if (!invoke_ifunc(image, address, &address)) return {};
   }
   return {address, true};
 }
@@ -758,13 +763,20 @@ bool replay_deferred_relocations(ImageState* image) {
       if (!executable_pointer(image, resolver)) return false;
       image->executed = true;
       if (g_operation_error) g_operation_error->execution_started = 1;
-      const uintptr_t resolved = invoke_ifunc(image, resolver);
+      uintptr_t resolved;
+      if (!invoke_ifunc(image, resolver, &resolved)) {
+        name_relocation(entry.offset, entry.type);
+        return false;
+      }
       store_word(image, destination, resolved);
       continue;
     }
     if (!provider_retained(image, entry.provider)) return false;
     const SymbolResolution resolution = materialize_defined_symbol(entry.provider, *entry.symbol);
-    if (!resolution.valid) return false;
+    if (!resolution.valid) {
+      name_relocation(entry.offset, entry.type);
+      return false;
+    }
 #if YUKILINKER_FULL
     if (native_emutls_accessor(image, entry.provider, *entry.symbol) &&
         !record_native_emutls_accessor(image, resolution.address))

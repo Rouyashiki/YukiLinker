@@ -25,8 +25,29 @@ its caller stubs report `caller image retired`, including during system dependen
 `RTLD_NEXT` starts after the caller, and explicit handles search their own scope.
 
 The host coordinates code-pointer lifetime, thread exit, callbacks and Core
-retirement. PRIVATE call barriers contain escaping exceptions where required by
-the ABI. C API callbacks must obey their declared signatures.
+retirement. PRIVATE catches exceptions escaping a runtime-invoked module
+constructor, finalizer, resolver, dependency provider or callback before they
+reach the runtime's exception-disabled business code. Fallible operations
+report the existing `YUKILINKER_C_IO_ERROR` at the affected stage with no system
+errno. Enumeration stops with `-1`; void thread-cleanup callbacks report through
+the host log. C API callbacks must obey their declared signatures.
+
+A failed constructor retains the existing FAILED/NODELETE ownership contract.
+A throwing finalizer consumes that entered step and reports incomplete cleanup;
+a later close resumes the remaining steps. Thread-destructor records and pins
+are released even after a throw. A throwing private `pthread_once` initializer
+resets its control, wakes waiters and returns `EFAULT`, allowing a later call to
+retry. Exceptions caught inside a module do not change these operations.
+
+These boundaries do not promise arbitrary cross-DSO exception interoperability.
+In particular, separately hidden static C++ runtimes can keep different
+exception TLS state: a module's `std::uncaught_exceptions()` count need not be
+balanced by a catch in another runtime. Use a compatible shared C++ exception
+runtime when cross-module exception-state semantics are required.
+The throwing module's unwinder must be able to enumerate its private image and
+the containing Core. A host that maps Core outside Bionic must include Core's
+program headers in `system_iterate_phdr`; ARM32 uses those headers to locate its
+exception index as well.
 
 ## TLS and executable mappings
 
@@ -342,3 +363,18 @@ Physical `riscv64` hardware and a native 16 KiB-kernel / `AT_PAGESZ=16384`
 linker and library hashes when reproducing results. Device policy, Java VM
 lifecycle and application integration require verification in the consuming
 application's environment.
+
+An anonymously mapped Core invoking SYSTEM modules can use the registered
+bootstrap's `yuki_bootstrap_call_module_v1` boundary. This optional symbol accepts
+a function address, four native-word arguments and an output word; it returns
+true after normal completion and leaves the output unchanged on a caught
+exception. The host must retain a bootstrap reference while the boundary is in
+use. Obtain that reference through `yuki_bootstrap_retain_module_bridge_v1`
+while the original reference is held: its non-tail `dlopen(RTLD_NOLOAD)` call
+runs from the registered bootstrap so Bionic selects the bootstrap's namespace.
+It verifies the retained handle's own export, and retries the bootstrap SONAME
+when Bionic cannot match the backing path, including a memfd path. It returns
+null if it cannot retain the existing mapping. A catch can create
+exception-runtime thread-local state in the bootstrap;
+without proof that those thread callbacks have drained, retain that reference
+through process exit. This does not change the existing handoff struct layouts.

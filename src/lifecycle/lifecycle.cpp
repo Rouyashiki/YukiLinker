@@ -66,14 +66,14 @@ void remove_process_exit_entries() {
 bool ensure_initializing_key() {
   if (__atomic_load_n(&g_initializing_key_valid, __ATOMIC_ACQUIRE)) return true;
   pthread_mutex_lock(&g_key_mutex);
-  if (!g_initializing_key_valid && !g_keys_retired) {
+  if (!__atomic_load_n(&g_initializing_key_valid, __ATOMIC_ACQUIRE) && !g_keys_retired) {
     const int error = pthread_key_create(&g_initializing_key, nullptr);
     if (error == 0)
       __atomic_store_n(&g_initializing_key_valid, true, __ATOMIC_RELEASE);
     else
       errno = error;
   }
-  const bool valid = g_initializing_key_valid;
+  const bool valid = __atomic_load_n(&g_initializing_key_valid, __ATOMIC_ACQUIRE);
   pthread_mutex_unlock(&g_key_mutex);
   return valid;
 }
@@ -89,14 +89,16 @@ ImageState* find_exit_owner(void* dso) {
     }
     registry_unlock();
   }
-  return g_initializing_key_valid
+  return __atomic_load_n(&g_initializing_key_valid, __ATOMIC_ACQUIRE)
              ? static_cast<ImageState*>(pthread_getspecific(g_initializing_key))
              : nullptr;
 }
 
 // Unlink one callback before dropping the lock. A callback can acquire TLS or register
 // another destructor; leave the remaining list in its current LIFO order on suspension.
-bool drain_exit_callbacks(ImageState* image, void* dso) {
+enum class ExitDrain { Complete, WaitingForTls, Failed };
+
+ExitDrain drain_exit_callbacks(ImageState* image, void* dso) {
   while (!finalization_waits_for_tls(image) || finalizing_at_exit_here(image)) {
     pthread_mutex_lock(&g_exit_mutex);
     ExitCallback** link = &image->exit_callbacks;
@@ -104,15 +106,22 @@ bool drain_exit_callbacks(ImageState* image, void* dso) {
     ExitCallback* callback = *link;
     if (callback != nullptr) *link = callback->next;
     pthread_mutex_unlock(&g_exit_mutex);
-    if (callback == nullptr) return true;
+    if (callback == nullptr) return ExitDrain::Complete;
     if (g_operation_error) g_operation_error->execution_started = 1;
+    bool completed;
     {
       CallbackGuard callback_scope(image, CallbackGuard::Code::Image);
-      call_module(callback->function, callback->argument);
+      completed = call_module(callback->function, callback->argument);
     }
     free_object(callback);
+    if (!completed) {
+      image->lifecycle.cleanup_blocked = true;
+      if (g_operation_error) g_operation_error->cleanup_incomplete = 1;
+      (void)module_exception(YUKILINKER_C_RETIREMENT);
+      return ExitDrain::Failed;
+    }
   }
-  return false;
+  return ExitDrain::WaitingForTls;
 }
 
 void discard_exit_callbacks(ImageState* image) {
@@ -192,10 +201,11 @@ bool finish_dso_cleanup(ImageState* image, DsoCleanup* record) {
   record->call.state = CleanupState::Pending;
   record->draining = true;
   record->draining_thread = pthread_self();
-  const bool drained = drain_exit_callbacks(image, record->cookie);
+  const auto drained = drain_exit_callbacks(image, record->cookie);
   record->draining = false;
-  if (!drained) {
-    record->call.state = CleanupState::WaitingForTls;
+  if (drained != ExitDrain::Complete) {
+    record->call.state =
+        drained == ExitDrain::Failed ? CleanupState::Pending : CleanupState::WaitingForTls;
     return false;
   }
   if (!record->cookie) {
@@ -208,13 +218,12 @@ bool finish_dso_cleanup(ImageState* image, DsoCleanup* record) {
 bool resume_dso_cleanup(ImageState* image) {
   auto& lifecycle = image->lifecycle;
   if (lifecycle.cleanup_record_failed) {
-    lifecycle.blocked_cleanup_pass = g_collection_pass;
+    lifecycle.cleanup_blocked = true;
     return cleanup_failure(YUKILINKER_C_NO_MEMORY);
   }
   for (auto* record = &lifecycle.dso_cleanup; record; record = record->next) {
     if (!finish_dso_cleanup(image, record)) {
-      if (record->call.state != CleanupState::WaitingForTls)
-        lifecycle.blocked_cleanup_pass = g_collection_pass;
+      if (record->call.state != CleanupState::WaitingForTls) lifecycle.cleanup_blocked = true;
       return false;
     }
   }
@@ -222,7 +231,7 @@ bool resume_dso_cleanup(ImageState* image) {
 }
 
 // A TLS hold pauses the ELF step. A refused or uncertain libc cleanup also fails this close
-// and must not be silently retried in the same pass, even if another cookie is waiting on TLS.
+// and must not be retried in the same collection, even if another cookie is waiting on TLS.
 bool pause_for_dso_cleanup(ImageState* image) {
   auto& lifecycle = image->lifecycle;
   bool waiting = false;
@@ -235,8 +244,9 @@ bool pause_for_dso_cleanup(ImageState* image) {
       failed = true;
   }
   if (failed) {
-    lifecycle.blocked_cleanup_pass = g_collection_pass;
-    cleanup_failure(exit_cleanup_uncertain() ? YUKILINKER_C_BUSY : YUKILINKER_C_IO_ERROR);
+    lifecycle.cleanup_blocked = true;
+    (void)fail_no_errno(exit_cleanup_uncertain() ? YUKILINKER_C_BUSY : YUKILINKER_C_IO_ERROR,
+                        YUKILINKER_C_RETIREMENT);
     return true;
   }
   // The ELF finalizer may have parked a cookie before another thread called exit().
@@ -353,19 +363,21 @@ bool run_initializers(ImageState* image) {
   if (pthread_setspecific(g_initializing_key, image) != 0)
     return fail(YUKILINKER_C_NO_MEMORY, YUKILINKER_C_INITIALIZATION);
 #endif  // #if YUKILINKER_FULL
+  bool completed = true;
   {
     CallbackGuard callback_scope(image, CallbackGuard::Code::Image);
     LifecycleFunction init = normalized_lifecycle_function(image, image->lifecycle.init);
-    if (init != nullptr) call_module(init);
-    for (size_t i = 0; i < image->lifecycle.init_count; ++i) {
+    if (init != nullptr) completed = call_module(init);
+    for (size_t i = 0; completed && i < image->lifecycle.init_count; ++i) {
       LifecycleFunction entry =
           normalized_lifecycle_function(image, image->lifecycle.init_array[i]);
-      if (entry != nullptr) call_module(entry);
+      if (entry != nullptr) completed = call_module(entry);
     }
   }
 #if YUKILINKER_FULL
   (void)pthread_setspecific(g_initializing_key, previous_initializing);
 #endif  // #if YUKILINKER_FULL
+  if (!completed) return module_exception(YUKILINKER_C_INITIALIZATION);
   image->lifecycle.initialized = true;
 #if YUKILINKER_FULL
   if (!image->host) {
@@ -387,7 +399,7 @@ void run_finalizers(ImageState* image) {
     return;
   Lifecycle& lifecycle = image->lifecycle;
   if (exit_cleanup_uncertain()) {
-    lifecycle.blocked_cleanup_pass = g_collection_pass;
+    lifecycle.cleanup_blocked = true;
     cleanup_failure(YUKILINKER_C_BUSY);
     return;
   }
@@ -418,17 +430,26 @@ void run_finalizers(ImageState* image) {
         image, step != 0 ? lifecycle.fini_array[step - 1] : lifecycle.fini);
     if (entry == nullptr) continue;
     if (g_operation_error) g_operation_error->execution_started = 1;
+    bool completed;
     {
       CallbackGuard callback_scope(image, CallbackGuard::Code::Image);
-      call_module(entry);
+      completed = call_module(entry);
+    }
+    if (!completed) {
+      // The entered step stays consumed. A later close resumes the remaining
+      // steps. Keep the image through every pass of this collection.
+      lifecycle.cleanup_blocked = true;
+      if (g_operation_error) g_operation_error->cleanup_incomplete = 1;
+      (void)module_exception(YUKILINKER_C_RETIREMENT);
+      return;
     }
 #if YUKILINKER_FULL
     if (pause_for_dso_cleanup(image)) return;
 #endif
   }
 #if YUKILINKER_FULL
-  const bool drained = drain_exit_callbacks(image, nullptr);
-  if (pause_for_dso_cleanup(image) || !drained) return;
+  const auto drained = drain_exit_callbacks(image, nullptr);
+  if (pause_for_dso_cleanup(image) || drained != ExitDrain::Complete) return;
 #endif  // #if YUKILINKER_FULL
   lifecycle.initialized = false;
 }

@@ -506,3 +506,27 @@ extern "C" [[gnu::visibility("default")]] void yuki_bootstrap_tango(uint32_t got
     return target.tango(0, 0, 0, 0, 0);
 }
 #endif
+
+// Bionic selects the dlopen namespace from its caller. Resolve and retain from
+// this registered DSO, before the adopting Core drops its original reference.
+extern "C" __attribute__((visibility("default"), noinline, disable_tail_calls)) void*
+yuki_bootstrap_retain_module_bridge_v1() noexcept {
+  const auto retain = [](const char* name) -> void* {
+    if (!name || !*name) return nullptr;
+    void* reference = ::dlopen(name, RTLD_NOW | RTLD_NOLOAD);
+    if (!reference) return nullptr;
+    if (::dlsym(reference, "yuki_bootstrap_retain_module_bridge_v1") ==
+        reinterpret_cast<void*>(yuki_bootstrap_retain_module_bridge_v1))
+      return reference;
+    (void)::dlclose(reference);
+    return nullptr;
+  };
+  Dl_info self{};
+  if (::dladdr(reinterpret_cast<const void*>(yuki_bootstrap_retain_module_bridge_v1), &self)) {
+    if (void* reference = retain(self.dli_fname)) return reference;
+  }
+  // FD-backed loads report their backing path, including /memfd: (deleted),
+  // independently of DT_SONAME. Match the bootstrap target's actual SONAME
+  // and verify the export before accepting its existing reference.
+  return retain(sizeof(void*) == 8 ? "libyloader64.so" : "libyloader32.so");
+}

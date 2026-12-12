@@ -56,6 +56,15 @@ and source forms share those settings. Core translation units select their own
 exception and RTTI flags. Choose one integration form per Core. Duplicate source
 attachment or mixed archive/source integration is rejected.
 
+Runtime business code is compiled with `-fno-exceptions` and a forced header
+that rejects accidental exception enablement. The sole exception is
+`src/runtime/module_exception_bridge.cpp`: its isolated, non-LTO object uses
+`-fexceptions` to catch exceptions escaping external module callbacks. It
+contains no internal throws or allocating diagnostics. Both integration forms
+link the C++ exception ABI support privately; they do not change the host's
+exception flags. Sanitizers still instrument the bridge, while CFI does not
+instrument its assembly call trampoline.
+
 ## Build options
 
 | Option | Default | Effect |

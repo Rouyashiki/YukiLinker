@@ -2,7 +2,9 @@
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -282,6 +284,204 @@ static void check_deferred_init(yukilinker_c_runtime* runtime, const char* direc
 }
 #endif
 
+#if defined(YUKILINKER_TEST_EXCEPTIONS)
+static void* exception_symbol(yukilinker_c_runtime* runtime, yukilinker_c_handle handle,
+                              const char* name) {
+  yukilinker_c_lookup_result value = yukilinker_c_lookup(runtime, handle, name, NULL);
+  assert(value.found && value.address);
+  return value.address;
+}
+
+struct exception_thread {
+  int (*tls)(int*);
+  int (*key)(int*, pthread_key_t*);
+  int* counts;
+  pthread_key_t number;
+};
+
+static void* exception_worker(void* opaque) {
+  struct exception_thread* data = (struct exception_thread*)opaque;
+  if (data->tls) assert(data->tls(data->counts) == 0);
+  if (data->key) assert(data->key(data->counts, &data->number) == 0);
+  return NULL;
+}
+
+struct exception_round {
+  yukilinker_c_runtime* runtime;
+  const char* directory;
+  yukilinker_c_handle handle;
+  yukilinker_c_close_result closing;
+  int counts[8];
+};
+
+static void* prepare_module_exceptions(void* opaque) {
+  struct exception_round* round = (struct exception_round*)opaque;
+  yukilinker_c_runtime* runtime = round->runtime;
+  const char* directory = round->directory;
+  char path[4096];
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions.so", directory);
+  yukilinker_c_open_options options = {
+      .size = sizeof(options), .flags = RTLD_NOW, .backend = YUKILINKER_C_BACKEND_PRIVATE};
+  yukilinker_c_error error = {0};
+  // The pure C host has no exception handlers or exception-enabled C++ frames.
+  assert(setenv("YUKILINKER_TEST_EXCEPTION_INIT", "caught", 1) == 0);
+  yukilinker_c_handle handle = yukilinker_c_open_path(runtime, path, &options, &error);
+  assert(unsetenv("YUKILINKER_TEST_EXCEPTION_INIT") == 0);
+  if (!handle.generation)
+    fprintf(stderr, "exception fixture open: code=%u stage=%u symbol=%s\n", error.detail.code,
+            error.detail.stage, error.detail.symbol);
+  assert(handle.generation);
+  int* counts = round->counts;
+  void (*configure)(int*);
+  int (*answer)(void), (*caught)(void), (*once_call)(void), (*exit_call)(int*), (*phdr)(int*);
+  int (*tls)(int*), (*key)(int*, pthread_key_t*), (*delete_key)(pthread_key_t);
+  yukilinker_c_image_visitor visit;
+  yukilinker_c_dependency_provider provider;
+#define EXCEPTION_SYMBOL(variable, name)                                 \
+  do {                                                                   \
+    void* address = exception_symbol(runtime, handle, name);             \
+    memcpy((void*)&(variable), (const void*)&address, sizeof(variable)); \
+  } while (0)
+  EXCEPTION_SYMBOL(configure, "exception_configure");
+  EXCEPTION_SYMBOL(answer, "exception_answer");
+  EXCEPTION_SYMBOL(caught, "exception_caught");
+  EXCEPTION_SYMBOL(visit, "exception_visit");
+  EXCEPTION_SYMBOL(provider, "exception_provider");
+  EXCEPTION_SYMBOL(phdr, "exception_phdr");
+  EXCEPTION_SYMBOL(once_call, "exception_once");
+  EXCEPTION_SYMBOL(exit_call, "exception_exit");
+  EXCEPTION_SYMBOL(tls, "exception_tls");
+  EXCEPTION_SYMBOL(key, "exception_key");
+  EXCEPTION_SYMBOL(delete_key, "exception_key_delete");
+#undef EXCEPTION_SYMBOL
+  configure(counts);
+  assert(answer() == 42 && caught() == 73 && counts[3] == 1);
+  counts[0] = 6;
+  assert(yukilinker_c_iterate_images(runtime, NULL, NULL, visit, counts) == -1);
+  counts[0] = 0;
+  assert(yukilinker_c_iterate_images(runtime, NULL, NULL, visit, counts) == 0 && answer() == 42);
+  counts[0] = 5;
+  assert(phdr(counts) == -1);
+  counts[0] = 0;
+  assert(phdr(counts) == 0 && counts[7] > 1);
+  counts[0] = 8;
+  yukilinker_c_lookup_result failed = yukilinker_c_lookup(runtime, handle, "exception_ifunc", NULL);
+  assert(!failed.found && failed.error.detail.code == YUKILINKER_C_IO_ERROR);
+  counts[0] = 0;
+  assert(exception_symbol(runtime, handle, "exception_ifunc") != NULL);
+  counts[0] = 4;
+  assert(once_call() == EFAULT && counts[6] == 1);
+  counts[0] = 0;
+  assert(once_call() == 0 && once_call() == 0 && counts[6] == 2);
+
+  yukilinker_c_context* context = yukilinker_c_context_create(runtime, directory, provider, counts);
+  assert(context);
+  yukilinker_c_open_options dependency_options = options;
+  dependency_options.context = context;
+  char dependency[4096];
+  snprintf(dependency, sizeof(dependency), "%s/libkey_consumer.so", directory);
+  counts[0] = 7;
+  yukilinker_c_handle refused =
+      yukilinker_c_open_path(runtime, dependency, &dependency_options, &error);
+  assert(!refused.generation && error.detail.code == YUKILINKER_C_IO_ERROR &&
+         error.detail.stage == YUKILINKER_C_DEPENDENCIES && error.detail.system_errno == 0);
+  counts[0] = 0;
+  refused = yukilinker_c_open_path(runtime, dependency, &dependency_options, &error);
+  assert(refused.generation && yukilinker_c_close(runtime, refused).info.private_mapping_unmapped);
+  assert(yukilinker_c_context_destroy(runtime, context));
+
+  counts[0] = 3;
+  struct exception_thread data = {.tls = tls, .key = key, .counts = counts};
+  pthread_t thread;
+  assert(pthread_create(&thread, NULL, exception_worker, &data) == 0);
+  assert(pthread_join(thread, NULL) == 0 && counts[5] == 2);
+  assert(delete_key(data.number) == 0);
+  yukilinker_c_runtime_stats stats = {0};
+  assert(yukilinker_c_query_stats(runtime, &stats) == YUKILINKER_C_OK &&
+         stats.thread_destructors == 0);
+  counts[0] = 0;
+  data.key = NULL;
+  assert(pthread_create(&thread, NULL, exception_worker, &data) == 0);
+  assert(pthread_join(thread, NULL) == 0 && counts[5] == 3);
+
+  assert(counts[3] == 8);
+  assert(exit_call(counts) == 0);
+  round->handle = handle;
+  return NULL;
+}
+
+static void* close_exception_module(void* opaque) {
+  struct exception_round* round = (struct exception_round*)opaque;
+  round->closing = yukilinker_c_close(round->runtime, round->handle);
+  return NULL;
+}
+
+static void check_module_exceptions(yukilinker_c_runtime* runtime, const char* directory) {
+  // Static libc++abi owns emulated TLS. Let each throwing thread exit before
+  // checking unload, so the test respects the same TLS lifetime as real modules.
+  struct exception_round round = {.runtime = runtime, .directory = directory};
+  pthread_t thread;
+  assert(pthread_create(&thread, NULL, prepare_module_exceptions, &round) == 0);
+  assert(pthread_join(thread, NULL) == 0);
+  yukilinker_c_handle handle = round.handle;
+  int* counts = round.counts;
+  char path[4096];
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions.so", directory);
+  yukilinker_c_open_options options = {
+      .size = sizeof(options), .flags = RTLD_NOW, .backend = YUKILINKER_C_BACKEND_PRIVATE};
+  yukilinker_c_error error = {0};
+  void (*configure)(int*);
+  counts[0] = 2;
+  assert(pthread_create(&thread, NULL, close_exception_module, &round) == 0);
+  assert(pthread_join(thread, NULL) == 0);
+  yukilinker_c_close_result closing = round.closing;
+  assert(closing.handle_valid && !closing.info.private_mapping_unmapped &&
+         closing.error.detail.code == YUKILINKER_C_IO_ERROR &&
+         closing.error.detail.cleanup_incomplete && counts[4] == 1 && counts[3] == 9);
+  counts[0] = 0;
+  closing = yukilinker_c_close(runtime, handle);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped && counts[4] == 1);
+
+  handle = yukilinker_c_open_path(runtime, path, &options, &error);
+  assert(handle.generation);
+  void* address = exception_symbol(runtime, handle, "exception_configure");
+  memcpy((void*)&configure, (const void*)&address, sizeof(configure));
+  configure(counts);
+  counts[0] = 1;
+  round.handle = handle;
+  assert(pthread_create(&thread, NULL, close_exception_module, &round) == 0);
+  assert(pthread_join(thread, NULL) == 0);
+  closing = round.closing;
+  assert(closing.handle_valid && closing.error.detail.code == YUKILINKER_C_IO_ERROR &&
+         closing.error.detail.cleanup_incomplete);
+  assert(counts[3] == 10);
+  const int finalizers = counts[2];
+  counts[0] = 0;
+  closing = yukilinker_c_close(runtime, handle);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped && counts[2] == finalizers);
+
+  // A partially executed constructor remains FAILED/NODELETE by the existing
+  // ownership contract. Verify continuation in one child without polluting the
+  // parent's subsequent owner-shutdown assertions with that deliberate retention.
+  pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    assert(setenv("YUKILINKER_TEST_EXCEPTION_INIT", "escape", 1) == 0);
+    handle = yukilinker_c_open_path(runtime, path, &options, &error);
+    assert(!handle.generation && error.detail.code == YUKILINKER_C_IO_ERROR &&
+           error.detail.stage == YUKILINKER_C_INITIALIZATION && error.detail.execution_started);
+    assert(unsetenv("YUKILINKER_TEST_EXCEPTION_INIT") == 0);
+    snprintf(path, sizeof(path), "%s/liblinker_module.so", directory);
+    handle = yukilinker_c_open_path(runtime, path, &options, &error);
+    assert(handle.generation && yukilinker_c_close(runtime, handle).info.private_mapping_unmapped);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  puts("PASS C host external exceptions, callback cleanup and same-process retries");
+}
+#endif
+
 __attribute__((visibility("default"))) int yukilinker_test_run(const char* directory) {
   assert(yukilinker_c_abi_version() == 1);
   assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_RUNTIME_OWNER));
@@ -333,6 +533,9 @@ __attribute__((visibility("default"))) int yukilinker_test_run(const char* direc
   check_image_observer(runtime, path);
   check_private_key_scope(runtime, directory);
   check_deferred_init(runtime, directory);
+#if defined(YUKILINKER_TEST_EXCEPTIONS)
+  check_module_exceptions(runtime, directory);
+#endif
   options.backend = YUKILINKER_C_BACKEND_PRIVATE;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   assert(fd >= 0);

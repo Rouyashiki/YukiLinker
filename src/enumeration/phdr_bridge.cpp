@@ -26,6 +26,7 @@ struct SystemIterateState {
   uint64_t host_adds = 0;
   uint64_t host_subs = 0;
   bool host_counted = false;
+  bool failed = false;
 };
 
 constexpr size_t kCountersEnd = offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(uint64_t);
@@ -47,7 +48,16 @@ int forward_system_image(struct dl_phdr_info* info, size_t size, void* opaque) {
   for (size_t i = 0; i < state->count; ++i)
     if (!state->reported[i] && reports_image(state->images[i], info, size))
       state->reported[i] = true;
-  if (size < kCountersEnd) return call_module(state->callback, info, size, state->user);
+  const auto invoke = [&](struct dl_phdr_info* entry, size_t bytes) {
+    int result = 0;
+    if (!call_module(state->callback, entry, bytes, state->user, &result)) {
+      state->failed = true;
+      return -1;
+    }
+    return result;
+  };
+  if (state->failed) return -1;
+  if (size < kCountersEnd) return invoke(info, size);
   // Every entry of one iteration carries the same counters, the host's plus the private ones, so a
   // private load or unload shows in the system entries as well.
   if (!state->host_counted) {
@@ -59,8 +69,7 @@ int forward_system_image(struct dl_phdr_info* info, size_t size, void* opaque) {
   memcpy(&entry, info, size < sizeof(entry) ? size : sizeof(entry));
   entry.dlpi_adds = state->host_adds + state->private_adds;
   entry.dlpi_subs = state->host_subs + state->private_subs;
-  return call_module(state->callback, &entry, size < sizeof(entry) ? size : sizeof(entry),
-                     state->user);
+  return invoke(&entry, size < sizeof(entry) ? size : sizeof(entry));
 }
 
 // The unwinder may enumerate Closing images on the thread running their finalizers. Between
@@ -118,7 +127,7 @@ int module_dl_iterate_phdr_for(ImageState* caller, PrivateDlIterateCallback call
     CallbackGuard system_scope(nullptr);
     result = host_iterate_phdr(forward_system_image, &state);
   }
-  for (size_t i = 0; i < filled && !result; ++i) {
+  for (size_t i = 0; i < filled && !result && !state.failed; ++i) {
     auto* image = images[i];
     if (reported[i]) continue;
     struct dl_phdr_info info{};
@@ -135,8 +144,19 @@ int module_dl_iterate_phdr_for(ImageState* caller, PrivateDlIterateCallback call
     info.dlpi_tls_modid = 0;
     info.dlpi_tls_data = nullptr;
     // The caller's callback runs, not image's code: image is only what it is told about.
-    CallbackGuard callback_scope(image);
-    result = call_module(callback, &info, sizeof(info), user);
+    bool completed;
+    {
+      CallbackGuard callback_scope(image);
+      completed = call_module(callback, &info, sizeof(info), user, &result);
+    }
+    if (!completed) {
+      state.failed = true;
+      result = -1;
+    }
+  }
+  if (state.failed) {
+    (void)module_exception(YUKILINKER_C_METADATA);
+    result = -1;
   }
   const bool collect = snapshot->collect_after;
   snapshot->~SnapshotGuard();
@@ -158,17 +178,67 @@ uintptr_t module_dl_unwind_find_exidx(uintptr_t pc, int* pcount) {
     // Bionic's do_dl_unwind_find_exidx: the containing image's PT_ARM_EXIDX, or none.
     const auto* headers = image->memory.program_headers;
     for (size_t i = 0; i < image->memory.program_header_count; ++i) {
-      if (headers[i].p_type != PT_ARM_EXIDX) continue;
-      *pcount = static_cast<int>(headers[i].p_memsz / 8);
-      return reinterpret_cast<uintptr_t>(image->memory.bias) + headers[i].p_vaddr;
+      const auto& header = headers[i];
+      if (header.p_type != PT_ARM_EXIDX || header.p_memsz % 8 != 0 ||
+          header.p_memsz / 8 > static_cast<size_t>(INT32_MAX) ||
+          !elf::segment_contains(headers, image->memory.program_header_count, header.p_vaddr,
+                                 header.p_memsz, PF_R)) {
+        continue;
+      }
+      if (pcount) *pcount = static_cast<int>(header.p_memsz / 8);
+      return reinterpret_cast<uintptr_t>(image->memory.bias) + header.p_vaddr;
     }
-    *pcount = 0;
+    if (pcount) *pcount = 0;
     return 0;
   }
-  // Any other pc is the system's. The lookup and the call drop the lock: Bionic takes g_dl_mutex.
+  // A host Core may itself be anonymously mapped and absent from Bionic's
+  // dl_unwind_find_exidx. Its host iterator supplies that image's program headers
+  // so an exception from a private module can find the Core's catch landing pad.
+  struct ExidxSearch {
+    uintptr_t pc;
+    uintptr_t address;
+    int count;
+    bool found;
+  } search{pc, 0, 0, false};
+  {
+    CallbackGuard system_scope(nullptr);
+    (void)host_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t size, void* opaque) {
+          auto& state = *static_cast<ExidxSearch*>(opaque);
+          constexpr size_t needed =
+              offsetof(struct dl_phdr_info, dlpi_phnum) + sizeof(info->dlpi_phnum);
+          if (size < needed || !info->dlpi_phdr || state.pc < info->dlpi_addr ||
+              !elf::segment_contains(info->dlpi_phdr, info->dlpi_phnum, state.pc - info->dlpi_addr,
+                                     1, PF_X))
+            return 0;
+          state.found = true;
+          for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& header = info->dlpi_phdr[i];
+            if (header.p_type != PT_ARM_EXIDX || header.p_memsz % 8 != 0 ||
+                header.p_memsz / 8 > static_cast<size_t>(INT32_MAX) ||
+                !elf::segment_contains(info->dlpi_phdr, info->dlpi_phnum, header.p_vaddr,
+                                       header.p_memsz, PF_R))
+              continue;
+            uintptr_t address;
+            if (__builtin_add_overflow(static_cast<uintptr_t>(info->dlpi_addr),
+                                       static_cast<uintptr_t>(header.p_vaddr), &address))
+              continue;
+            state.address = address;
+            state.count = static_cast<int>(header.p_memsz / 8);
+            break;
+          }
+          return 1;
+        },
+        &search);
+  }
+  if (search.found) {
+    if (pcount) *pcount = search.count;
+    return search.address;
+  }
+  // A host iterator can omit system entries; preserve Bionic's fallback.
   void* system = nullptr;
   if (!host_dlsym(RTLD_DEFAULT, "dl_unwind_find_exidx", nullptr, &system) || !system) {
-    *pcount = 0;
+    if (pcount) *pcount = 0;
     return 0;
   }
   CallbackGuard system_scope(nullptr);

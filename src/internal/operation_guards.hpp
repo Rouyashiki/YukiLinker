@@ -51,7 +51,34 @@ extern bool g_keys_retired;
 // Whether api_prepare_fork took the locks: the keys can come into being before api_after_fork.
 extern bool g_fork_locked;
 void recover_early_fork_child();
-extern bool g_operation_depth_valid;
+extern size_t g_operation_key_state;
+inline constexpr size_t kOperationKeyValid = size_t{1};
+inline constexpr size_t kOperationKeyActiveStep = size_t{2};
+
+struct OperationKeyAccess {
+  bool entered = false;
+  OperationKeyAccess() noexcept {
+    size_t cur = __atomic_load_n(&g_operation_key_state, __ATOMIC_ACQUIRE);
+    while ((cur & kOperationKeyValid) != 0) {
+      if (__atomic_compare_exchange_n(&g_operation_key_state, &cur, cur + kOperationKeyActiveStep,
+                                      true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        entered = true;
+        return;
+      }
+    }
+  }
+  ~OperationKeyAccess() noexcept {
+    if (entered) {
+      __atomic_sub_fetch(&g_operation_key_state, kOperationKeyActiveStep, __ATOMIC_ACQ_REL);
+    }
+  }
+  OperationKeyAccess(const OperationKeyAccess&) = delete;
+  OperationKeyAccess& operator=(const OperationKeyAccess&) = delete;
+};
+
+static inline bool operation_depth_valid() {
+  return (__atomic_load_n(&g_operation_key_state, __ATOMIC_ACQUIRE) & kOperationKeyValid) != 0;
+}
 extern size_t g_active_operations;
 // The admissions among g_active_operations still waiting in operation_lock for the mutex. They
 // hold nothing yet: once one has the lock, it sees whatever the holder changed meanwhile.
@@ -81,19 +108,19 @@ static inline void initialize_operation_key() {
     pthread_key_delete(g_operation_depth_key);
     return;
   }
-  __atomic_store_n(&g_operation_depth_valid, true, __ATOMIC_RELEASE);
+  __atomic_or_fetch(&g_operation_key_state, kOperationKeyValid, __ATOMIC_RELEASE);
 }
 // Registers the runtime's atfork handlers with libc; once, by the call that created the keys.
 void register_fork_handlers();
 static inline bool ensure_operation_keys() {
-  if (__atomic_load_n(&g_operation_depth_valid, __ATOMIC_ACQUIRE)) return true;
+  if (operation_depth_valid()) return true;
   pthread_mutex_lock(&g_key_mutex);
   bool created = false;
-  if (!g_operation_depth_valid && !g_keys_retired) {
+  if (!operation_depth_valid() && !g_keys_retired) {
     initialize_operation_key();
-    created = g_operation_depth_valid;
+    created = operation_depth_valid();
   }
-  const bool valid = g_operation_depth_valid;
+  const bool valid = operation_depth_valid();
   pthread_mutex_unlock(&g_key_mutex);
   // Outside g_key_mutex: libc takes its atfork lock, under which a fork takes g_key_mutex.
   if (created) register_fork_handlers();
@@ -106,15 +133,16 @@ static inline bool ensure_operation_keys() {
 constexpr unsigned kLockWaitShift = sizeof(uintptr_t) * 8 - 8;
 constexpr uintptr_t kDepthMask = (uintptr_t{1} << kLockWaitShift) - 1;
 static inline uintptr_t operation_key_value() {
-  return g_operation_depth_valid
-             ? reinterpret_cast<uintptr_t>(pthread_getspecific(g_operation_depth_key))
-             : 0;
+  OperationKeyAccess access;
+  return access.entered ? reinterpret_cast<uintptr_t>(pthread_getspecific(g_operation_depth_key))
+                        : 0;
 }
 static inline uintptr_t operation_depth() { return operation_key_value() & kDepthMask; }
 // Stores this thread's key value; false when the store failed and the key still holds the old one.
 // Each change below is undone only if it was stored, so a failed store never makes a field wrap.
 static inline bool store_operation_key(uintptr_t value) {
-  return g_operation_depth_valid &&
+  OperationKeyAccess access;
+  return access.entered &&
          pthread_setspecific(g_operation_depth_key, reinterpret_cast<void*>(value)) == 0;
 }
 static inline void operation_lock() {
@@ -322,10 +350,10 @@ struct CallbackGuard {
     }
     depth = operation_depth();
     // Once shutdown deleted the keys, their indexes can belong to another library.
-    previous = g_operation_depth_valid
+    previous = operation_depth_valid()
                    ? static_cast<CallbackGuard*>(pthread_getspecific(g_callback_key))
                    : nullptr;
-    linked = g_operation_depth_valid && pthread_setspecific(g_callback_key, this) == 0;
+    linked = operation_depth_valid() && pthread_setspecific(g_callback_key, this) == 0;
     if (!linked && code == Code::TlsDestructor) {
       // The thread's destructor record still pins the image. Keep the lock for this callback.
       if (image) --active_counter();
@@ -335,11 +363,11 @@ struct CallbackGuard {
     if (before_release && !linked) return;
     // A depth of 0 leaves no lock to drop, unless the keys are gone: then every depth reads 0 and
     // an operation keeps the lock throughout.
-    if (depth == 0 && g_operation_depth_valid) return;
+    if (depth == 0 && operation_depth_valid()) return;
     // The depth goes to 0; a wait of an interrupted operation_lock stays recorded. The lock is
     // dropped only once the key says so: a key that kept the depth would have this thread's nested
     // operations unlock a mutex it no longer holds.
-    if (g_operation_depth_valid && !store_operation_key(operation_key_value() & ~kDepthMask)) {
+    if (operation_depth_valid() && !store_operation_key(operation_key_value() & ~kDepthMask)) {
       // Fork recovery already counts the lock levels that stayed in the operation key.
       depth = 0;
       return;
@@ -364,7 +392,7 @@ struct CallbackGuard {
       // A restore that fails leaves the depth reading 0 while the lock is held depth times, as an
       // operation_lock whose store failed does: each unlock still gives its admission and its
       // lock level back, and a later callback keeps the lock instead of dropping it.
-      if (g_operation_depth_valid)
+      if (operation_depth_valid())
         (void)store_operation_key((operation_key_value() & ~kDepthMask) | depth);
       held.take_back();
     }
@@ -397,7 +425,7 @@ struct CallerCall {
 #endif
   explicit CallerCall(ImageState* caller) : image(caller) {
 #if YUKILINKER_FULL
-    if (!image || !g_operation_depth_valid) {
+    if (!image || !operation_depth_valid()) {
       image = nullptr;
       return;
     }
@@ -434,7 +462,7 @@ struct CallerCall {
     // A marker the key still names is left allocated, never freed under it: an exit or a fork
     // child that walks the chain then finds a marker of a call that is over, whose image was
     // counted back here, and a leak is all that is left.
-    if (g_operation_depth_valid && pthread_setspecific(g_callback_key, marker->previous) != 0) {
+    if (operation_depth_valid() && pthread_setspecific(g_callback_key, marker->previous) != 0) {
       marker->image = nullptr;
       return;
     }
@@ -487,7 +515,7 @@ static inline bool admits_private_tls(const ImageState* owner) {
   if (owner->releasing || (owner->lifecycle.finalizing && !owner->lifecycle.initialized))
     return false;
   if (!context_sealed(owner->context)) return true;
-  if (!g_operation_depth_valid) return false;
+  if (!operation_depth_valid()) return false;
   for (auto* frame = static_cast<const CallbackGuard*>(pthread_getspecific(g_callback_key)); frame;
        frame = frame->previous)
     if (frame->code != CallbackGuard::Code::Host && frame->image &&
@@ -498,7 +526,7 @@ static inline bool admits_private_tls(const ImageState* owner) {
 
 // Whether a callback frame of this thread is open: a CallerCall's marker is none.
 static inline bool callback_frame_open() {
-  if (!g_operation_depth_valid) return false;
+  if (!operation_depth_valid()) return false;
   for (auto* frame = static_cast<const CallbackGuard*>(pthread_getspecific(g_callback_key)); frame;
        frame = frame->previous)
     if (!frame->caller_call) return true;
@@ -549,7 +577,7 @@ struct SnapshotGuard {
         count(size)
 #if YUKILINKER_FULL
         ,
-        previous(size && g_operation_depth_valid
+        previous(size && operation_depth_valid()
                      ? static_cast<SnapshotGuard*>(pthread_getspecific(g_snapshot_key))
                      : nullptr),
         thread(pthread_self()),
@@ -560,7 +588,7 @@ struct SnapshotGuard {
     if (!count) return;
     for (size_t i = 0; i < count; ++i) ++images[i]->non_tls_calls;
 #if YUKILINKER_FULL
-    linked = g_operation_depth_valid && pthread_setspecific(g_snapshot_key, this) == 0;
+    linked = operation_depth_valid() && pthread_setspecific(g_snapshot_key, this) == 0;
     if (waitable) {
       next_active = g_active_snapshots;
       g_active_snapshots = this;

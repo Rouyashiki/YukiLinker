@@ -245,14 +245,18 @@ void dispatch(void* opaque) {
   KeyCallback call{};
   while (next_callback(thread, &call)) {
     auto* owner = thread->pending;
-    CallbackGuard frame(owner, CallbackGuard::Code::TlsDestructor, false, take_callback_pin,
-                        thread);
-    call_module(call.function, call.argument);
-    if (!frame.saved_state) {
-      // The callback ran under the lock. Its pending record also survives a fork in that call.
-      ScopedSignalBlocker signals;
-      take_callback_pin(owner, thread);
+    bool completed;
+    {
+      CallbackGuard frame(owner, CallbackGuard::Code::TlsDestructor, false, take_callback_pin,
+                          thread);
+      completed = call_module(call.function, call.argument);
+      if (!frame.saved_state) {
+        // The callback ran under the lock. Its pending record also survives a fork in that call.
+        ScopedSignalBlocker signals;
+        take_callback_pin(owner, thread);
+      }
     }
+    if (!completed) (void)module_exception(YUKILINKER_C_RETIREMENT);
   }
   // On Bionic's last pass, a rearmed public key is still readable by later destructors.
   // Its value keeps the owner live until an explicit clear/delete or confirmed thread exit.
@@ -308,6 +312,7 @@ int module_pthread_once(pthread_once_t* once, void (*initialize)()) {
   ScopedForkUnlock fork_locks;
   auto* control_image = caller_image(once);
   bool collect_control = false;
+  bool completed = true;
   {
     // Pin a distinct control image across the unlocked wait and initializer so another thread
     // cannot unmap *once before the completion store or futex wake.
@@ -356,24 +361,26 @@ int module_pthread_once(pthread_once_t* once, void (*initialize)()) {
         OnceCall call{once, entry};
         pthread_cleanup_push(abandon_once_call, &call);
         signals.restore();
-        call_module(initialize);
-        // A concurrent fork may hold the operation lock when the initializer returns. Publish
-        // completion before reacquiring it so the child inherits the initialized state.
-        __atomic_store_n(once, kOnceDone, __ATOMIC_RELEASE);
-        wake_once(once);
+        completed = call_module(initialize);
         signals.block();
         pthread_cleanup_pop(0);
+        // A concurrent fork may hold the operation lock when the initializer returns. Publish
+        // completion or retryability before reacquiring it so the child inherits
+        // a settled control word even when the initializer threw.
+        __atomic_store_n(once, completed ? kOnceDone : PTHREAD_ONCE_INIT, __ATOMIC_RELEASE);
+        wake_once(once);
       }
       finish_once(entry);
     }
     collect_control = pinned_control && !control_pin.previous && control_pin.collect_after;
   }
-  if (collect_control) {
+  if (!completed || collect_control) {
     signals.restore();
-    (void)collect_images();
+    if (!completed) (void)module_exception(YUKILINKER_C_INITIALIZATION);
+    if (collect_control) (void)collect_images();
     signals.block();
   }
-  return 0;
+  return completed ? 0 : EFAULT;
 }
 
 int module_pthread_key_create(pthread_key_t* number, void (*destructor)(void*)) {

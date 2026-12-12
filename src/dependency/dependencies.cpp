@@ -64,14 +64,22 @@ int search_paths(ImageState* image, const char* list, const char* name, char* pa
 // cut it short and, for an absolute name, open another file. load_image refuses an origin that
 // does not fit, and open() one longer than PATH_MAX.
 int open_private_dependency(ImageState* image, const char* name, char* path, size_t capacity,
-                            const char** origin, bool* by_path) {
+                            const char** origin, bool* by_path, bool* failed) {
   *origin = path;
   *by_path = false;
+  *failed = false;
   if (image->context->provider) {
     int fd;
+    bool completed;
     {
       CallbackGuard callback_scope(image);
-      fd = call_module(image->context->provider, image->context->user, image->origin, name);
+      completed =
+          call_module(image->context->provider, image->context->user, image->origin, name, &fd);
+    }
+    if (!completed) {
+      *failed = true;
+      (void)module_exception(YUKILINKER_C_DEPENDENCIES);
+      return -1;
     }
     if (fd >= 0) {
       *origin = name;
@@ -225,8 +233,13 @@ bool open_dependencies(ImageState* image, const DynamicParse& parse) {
     if (!path) return fail(YUKILINKER_C_NO_MEMORY, YUKILINKER_C_DEPENDENCIES, name);
     const char* origin = nullptr;
     bool by_path = false;
-    int fd =
-        open_private_dependency(image, name, path->bytes, sizeof(path->bytes), &origin, &by_path);
+    bool failed;
+    int fd = open_private_dependency(image, name, path->bytes, sizeof(path->bytes), &origin,
+                                     &by_path, &failed);
+    if (failed) {
+      free_object(path);
+      return false;
+    }
     if (fd >= 0) {
       ImageState* previous = g_loading_parent;
       g_loading_parent = image;

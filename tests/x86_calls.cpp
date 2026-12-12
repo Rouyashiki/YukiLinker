@@ -53,27 +53,41 @@ uintptr_t backtrace_callback(uintptr_t first, uintptr_t second, uintptr_t user) 
 [[gnu::noinline, clang::disable_tail_calls]] void check_stack_walk() {
   // The walk must reach the call site in exercise_x86_calls above the barrier.
   StackWalk walk{reinterpret_cast<uintptr_t>(__builtin_return_address(0)), false};
+  uintptr_t result = 0;
   assert(yuki_call_barrier(reinterpret_cast<const void*>(backtrace_callback), 11, 19,
-                           reinterpret_cast<uintptr_t>(&walk)) == 71 &&
-         walk.found);
+                           reinterpret_cast<uintptr_t>(&walk), &result) &&
+         result == 71 && walk.found);
 }
 
-uintptr_t throw_from_callback(uintptr_t, uintptr_t, uintptr_t) { throw 1; }
+uintptr_t throw_from_callback(uintptr_t argument, uintptr_t, uintptr_t) {
+  struct Cleanup {
+    unsigned* count;
+    ~Cleanup() { ++*count; }
+  };
+  // The assembly ABI transports the caller's pointer as a native word.
+  auto* count = reinterpret_cast<unsigned*>(argument);  // NOLINT(performance-no-int-to-ptr)
+  // Its destructor is the assertion target on the exception exit path.
+  Cleanup cleanup{count};  // NOLINT(clang-analyzer-deadcode.DeadStores)
+  throw 73;
+}
+
+uintptr_t caught_from_callback(uintptr_t, uintptr_t, uintptr_t) {
+  try {
+    throw 71;
+  } catch (int value) {
+    return static_cast<uintptr_t>(value);
+  }
+}
 
 void check_exception_barrier() {
-  const pid_t child = fork();
-  assert(child >= 0);
-  if (child == 0) {
-    std::set_terminate([] { _exit(73); });
-    try {
-      yuki_call_barrier(reinterpret_cast<const void*>(throw_from_callback), 0, 0, 0);
-    } catch (...) {
-      _exit(1);
-    }
-    _exit(2);
-  }
-  int status = 0;
-  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 73);
+  unsigned cleaned = 0;
+  uintptr_t result = 19;
+  assert(!yuki_call_barrier(reinterpret_cast<const void*>(throw_from_callback),
+                            reinterpret_cast<uintptr_t>(&cleaned), 0, 0, &result));
+  assert(cleaned == 1 && result == 19);
+  assert(yuki_call_barrier(reinterpret_cast<const void*>(caught_from_callback), 0, 0, 0, &result) &&
+         result == 71);
+  check_stack_walk();
 }
 }  // namespace
 

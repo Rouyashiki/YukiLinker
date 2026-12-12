@@ -111,7 +111,7 @@ bool unpinned_image(const ImageState* image) {
 // its last thread_local destructor has run. Only outside every operation and callback of this
 // thread: a frame below would hold pointers into the images, or another thread's state.
 void collect_unpinned() {
-  if (!g_operation_depth_valid || operation_depth() != 1 || callback_frame_open() || g_tls_stopped)
+  if (!operation_depth_valid() || operation_depth() != 1 || callback_frame_open() || g_tls_stopped)
     return;
   (void)collect_images();
 }
@@ -758,10 +758,12 @@ void run_thread_destructor(void* opaque) {
   ImageState* owner = record->owner;
   // Keep the record linked across the unlocked callback. A fork on another thread must
   // be able to drop this pin in the child, even though the callback there will never return.
+  bool completed;
   {
     CallbackGuard callback_scope(owner, CallbackGuard::Code::TlsDestructor);
-    call_module(record->function, record->argument);
+    completed = call_module(record->function, record->argument);
   }
+  if (!completed) (void)module_exception(YUKILINKER_C_RETIREMENT);
   // Bionic's __cxa_thread_finalize runs this as the thread exits, before the key destructors and
   // with no loader lock held. Check the owner before a signal can collect the unpinned image.
   bool unpinned;

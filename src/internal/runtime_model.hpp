@@ -53,3 +53,16 @@
 #include "retained_source.hpp"
 #include "runtime_owner.hpp"
 #include "tls_model.hpp"
+
+namespace yukilinker::internal {
+
+// Call only after the CallbackGuard restored this operation's error slot and lock.
+// Void callback ABIs have no error result, so their failure also reaches the host log.
+inline bool module_exception(uint32_t stage) {
+  const bool result = fail_no_errno(YUKILINKER_C_IO_ERROR, stage);
+  if (!g_operation_error)
+    host_log_error("yukilinker: exception escaped an external module callback (stage %u)", stage);
+  return result;
+}
+
+}  // namespace yukilinker::internal
