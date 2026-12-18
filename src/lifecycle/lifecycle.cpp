@@ -245,6 +245,7 @@ bool pause_for_dso_cleanup(ImageState* image) {
   }
   if (failed) {
     lifecycle.cleanup_blocked = true;
+    if (g_operation_error) g_operation_error->cleanup_incomplete = 1;
     (void)fail_no_errno(exit_cleanup_uncertain() ? YUKILINKER_C_BUSY : YUKILINKER_C_IO_ERROR,
                         YUKILINKER_C_RETIREMENT);
     return true;
