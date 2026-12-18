@@ -419,6 +419,188 @@ class Runtime {
   yukilinker_c_runtime* handle_ = nullptr;
 };
 
+namespace bionic {
+
+using Stage = yukilinker_c_bionic_stage;
+using Error = yukilinker_c_bionic_error;
+using Failure = yukilinker_c_bionic_failure;
+using Identity = yukilinker_c_bionic_identity;
+using Object = yukilinker_c_bionic_object;
+using LoaderApi = yukilinker_c_bionic_loader_api;
+using CallerContext = yukilinker_c_bionic_caller_context;
+using LoadResult = yukilinker_c_bionic_load_result;
+using Config = yukilinker_c_bionic_config;
+using SoinfoLayout = yukilinker_c_bionic_soinfo_layout;
+using ExitStatus = yukilinker_c_bionic_exit_status;
+using ExitResult = yukilinker_c_bionic_exit_result;
+using ExitServices = yukilinker_c_bionic_exit_services;
+
+inline bool configure(const Config& config) noexcept {
+  return yukilinker_c_bionic_configure(&config);
+}
+inline bool prepare_caller(CallerContext& context, Failure& failure) noexcept {
+  return yukilinker_c_bionic_prepare_caller(&context, &failure);
+}
+inline LoadResult load(const char* path, int flags,
+                       const android_dlextinfo* ext = nullptr) noexcept {
+  LoadResult result{};
+  yukilinker_c_bionic_load(path, flags, ext, &result);
+  return result;
+}
+inline LoadResult load(const char* path, int flags, const android_dlextinfo& ext) noexcept {
+  return load(path, flags, &ext);
+}
+inline const char* stage_name(uint32_t stage) noexcept {
+  return yukilinker_c_bionic_stage_name(stage);
+}
+inline const char* error_name(uint32_t error) noexcept {
+  return yukilinker_c_bionic_error_name(error);
+}
+inline bool probe_soinfo_layout(SoinfoLayout& out) noexcept {
+  return yukilinker_c_bionic_probe_soinfo_layout(&out);
+}
+inline void reclaim_cfi_shadow(uintptr_t start, size_t size) noexcept {
+  yukilinker_c_bionic_reclaim_cfi_shadow(start, size);
+}
+inline void sync_cfi_shadow(uintptr_t old_start, uintptr_t new_start, size_t size) noexcept {
+  yukilinker_c_bionic_sync_cfi_shadow(old_start, new_start, size);
+}
+inline bool prepare_linker() noexcept { return yukilinker_c_bionic_prepare_linker(); }
+inline int hide_from_solist(const char* path_substr) noexcept {
+  return yukilinker_c_bionic_hide_from_solist(path_substr);
+}
+inline int drop_module_from_solist(const char* path_substr, bool dry_run,
+                                   bool keep_mapped = true) noexcept {
+  return yukilinker_c_bionic_drop_module_from_solist(path_substr, dry_run, keep_mapped);
+}
+inline int drop_lib_containing(uintptr_t addr, bool keep_mapped = false) noexcept {
+  return yukilinker_c_bionic_drop_lib_containing(addr, keep_mapped);
+}
+inline int release_lib_containing(uintptr_t addr) noexcept {
+  return yukilinker_c_bionic_release_lib_containing(addr);
+}
+inline bool close_and_clean(void* handle, uintptr_t anchor, bool quiet = false) noexcept {
+  return yukilinker_c_bionic_close_and_clean(handle, anchor, quiet);
+}
+inline int spoof_loaded_object_maps(uintptr_t address, bool private_only) noexcept {
+  return yukilinker_c_bionic_spoof_loaded_object_maps(address, private_only);
+}
+inline int spoof_virtual_maps(const char* path_substr, bool private_only) noexcept {
+  return yukilinker_c_bionic_spoof_virtual_maps(path_substr, private_only);
+}
+inline int spoof_fd_maps(int fd, bool private_only) noexcept {
+  return yukilinker_c_bionic_spoof_fd_maps(fd, private_only);
+}
+inline int name_anonymous_exec(const char* anon_name) noexcept {
+  return yukilinker_c_bionic_name_anonymous_exec(anon_name);
+}
+inline ExitResult compact_exit_handlers() noexcept {
+  ExitResult result{};
+  yukilinker_c_bionic_compact_exit_handlers(&result);
+  return result;
+}
+inline ExitResult compact_exit_handlers(const ExitServices& services, size_t page_size) noexcept {
+  ExitResult result{};
+  yukilinker_c_bionic_compact_exit_handlers_with_services(&services, page_size, &result);
+  return result;
+}
+
+}  // namespace bionic
+
+namespace exceptions {
+
+inline bool call_module(const void* function, uintptr_t a0, uintptr_t a1, uintptr_t a2,
+                        uintptr_t a3, uintptr_t* result) noexcept {
+  return yukilinker_c_call_module(function, a0, a1, a2, a3, result);
+}
+inline bool boundary_active() noexcept { return yukilinker_c_exception_boundary_active(); }
+inline bool caught() noexcept { return yukilinker_c_exception_caught(); }
+inline void prepare_fork() noexcept { yukilinker_c_exception_prepare_fork(); }
+inline void after_fork_parent() noexcept { yukilinker_c_exception_after_fork_parent(); }
+inline void after_fork_child(pid_t parent_tid) noexcept {
+  yukilinker_c_exception_after_fork_child(parent_tid);
+}
+
+}  // namespace exceptions
+
+namespace core {
+
+inline bool private_tsd_used() noexcept { return yukilinker_c_core_private_tsd_used(); }
+inline bool prepare_fork() noexcept { return yukilinker_c_core_prepare_fork(); }
+inline void after_fork_parent() noexcept { yukilinker_c_core_after_fork_parent(); }
+inline void after_fork_child() noexcept { yukilinker_c_core_after_fork_child(); }
+inline int drain_current_thread_tsd() noexcept {
+  return yukilinker_c_core_drain_current_thread_tsd();
+}
+inline int system_iterate_phdr(int (*callback)(struct dl_phdr_info*, size_t, void*),
+                               void* data) noexcept {
+  return yukilinker_c_core_system_iterate_phdr(callback, data);
+}
+inline int linker_iterate_phdr(int (*callback)(struct dl_phdr_info*, size_t, void*),
+                               void* data) noexcept {
+  return yukilinker_c_core_linker_iterate_phdr(callback, data);
+}
+inline int system_unwind_iterate_phdr(int (*callback)(struct dl_phdr_info*, size_t, void*),
+                                      void* data) noexcept {
+  return yukilinker_c_core_system_unwind_iterate_phdr(callback, data);
+}
+#if defined(__arm__)
+inline uintptr_t system_unwind_find_exidx(uintptr_t pc, int* count) noexcept {
+  return yukilinker_c_core_system_unwind_find_exidx(pc, count);
+}
+#endif
+inline bool prepare_runtime_retirement(uintptr_t base, size_t span) noexcept {
+  return yukilinker_c_core_prepare_runtime_retirement(base, span);
+}
+inline bool runtime_profile_ready(uintptr_t base, size_t span) noexcept {
+  return yukilinker_c_core_runtime_profile_ready(base, span);
+}
+inline yukilinker_c_core_unmap_fn retirement_unmap() noexcept {
+  return yukilinker_c_core_retirement_unmap();
+}
+inline int finish_runtime_retirement() noexcept {
+  return yukilinker_c_core_finish_runtime_retirement();
+}
+inline bool runtime_closed() noexcept { return yukilinker_c_core_runtime_closed(); }
+
+}  // namespace core
+
+namespace handoff {
+
+using Result = yukilinker_c_handoff_result;
+
+inline Result verify(uintptr_t core, size_t size, uintptr_t loader,
+                     const uintptr_t* capabilities = nullptr, size_t count = 0) noexcept {
+  Result result{};
+  yukilinker_c_handoff_verify(core, size, loader, capabilities, count, &result);
+  return result;
+}
+inline Result verify_loaded(uintptr_t core_reference, uintptr_t loader,
+                            const uintptr_t* capabilities = nullptr, size_t count = 0) noexcept {
+  Result result{};
+  yukilinker_c_handoff_verify_loaded(core_reference, loader, capabilities, count, &result);
+  return result;
+}
+inline bool retirement_ready() noexcept { return yukilinker_c_handoff_retirement_ready(); }
+inline void* bootstrap_reference(const void* local_anchor, const char* entry,
+                                 const char* soname = nullptr) noexcept {
+  return yukilinker_c_handoff_bootstrap_reference(local_anchor, entry, soname);
+}
+inline bool adopt_anonymous_loader(uintptr_t base, size_t span, void* loader) noexcept {
+  return yukilinker_c_handoff_adopt_anonymous_loader(base, span, loader);
+}
+inline bool anonymous_image_matches(uintptr_t base, size_t span) noexcept {
+  return yukilinker_c_handoff_anonymous_image_matches(base, span);
+}
+inline bool release_dependencies() noexcept { return yukilinker_c_handoff_release_dependencies(); }
+inline bool owns_core_reference() noexcept { return yukilinker_c_handoff_owns_core_reference(); }
+inline void* take_core_reference() noexcept { return yukilinker_c_handoff_take_core_reference(); }
+inline bool close_loader_reference(bool clean_bionic = true) noexcept {
+  return yukilinker_c_handoff_close_loader_reference(clean_bionic);
+}
+
+}  // namespace handoff
+
 }  // namespace yukilinker
 #if defined(__GNUC__)
 #pragma GCC visibility pop

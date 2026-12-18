@@ -122,3 +122,38 @@ query or lease the reported image without lock-order inversion:
 
 A fork child clears any inherited observer registration and bumps the observer
 epoch so parent callbacks are not invoked in the child until explicitly rebound.
+
+## Android Bionic utilities and module exception boundary
+
+`YukiLinker::runtime` also bundles zero-exception Android Bionic helpers
+(`YUKILINKER_C_FEATURE_BIONIC_UTILITIES` = 34) and a lock-free, zero-`PT_TLS`
+module exception boundary (`YUKILINKER_C_FEATURE_EXCEPTION_BOUNDARY` = 35):
+
+- `yukilinker_c_bionic_configure` injects optional `system_iterate_phdr` and
+  `log` callbacks before solist/maps operations (when linked with
+  `YukiLinker::anonymous_core`, `system_iterate_phdr` automatically defaults to
+  `yukilinker_c_core_system_iterate_phdr` so `--wrap=dl_iterate_phdr` does not
+  hide system libraries).
+- `yukilinker_c_bionic_prepare_caller` / `yukilinker_c_bionic_load` resolve
+  Bionic `__loader_*` symbols directly and verify a `libc.so` caller anchor.
+- `yukilinker_c_bionic_hide_from_solist`, `yukilinker_c_bionic_*_lib_containing`,
+  `yukilinker_c_bionic_close_and_clean`, `yukilinker_c_bionic_reclaim_cfi_shadow`,
+  `yukilinker_c_bionic_sync_cfi_shadow`, `yukilinker_c_bionic_spoof_*`,
+  `yukilinker_c_bionic_name_anonymous_exec`, and
+  `yukilinker_c_bionic_compact_exit_handlers` (`yukilinker::bionic`).
+- `yukilinker_c_call_module`, `yukilinker_c_exception_boundary_active`,
+  `yukilinker_c_exception_caught`, and `yukilinker_c_exception_after_fork_child`
+  (`yukilinker::exceptions`).
+
+## Anonymous Core companion (`YukiLinker::anonymous_core`)
+
+Self-mapped anonymous Cores link `YukiLinker::anonymous_core` (or invoke
+`yukilinker_add_anonymous_core_sources()`, feature bit 36) for `--wrap` TSD/phdr
+isolation, relocation handoff verification, and expand
+`YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()` inside a Core translation unit so
+bootstrap adoption symbols remain dynamically exported under `-Wl,--exclude-libs,ALL`.
+`YUKILINKER_C_FEATURE_ANONYMOUS_CORE` reports header/runtime support for the
+companion target across all supported ABIs; the synchronous retirement tails
+(`yukilinker_ret_ctx`, `yukilinker_self_unmap_tail`,
+`yukilinker_self_dlclose_tail`) are provided on `arm64-v8a` and `armeabi-v7a`,
+and `yukilinker_c_core_system_unwind_find_exidx` is `armeabi-v7a`-only.

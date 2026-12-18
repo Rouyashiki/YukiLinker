@@ -2,6 +2,7 @@
 # Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 option(YUKILINKER_BUILD_BOOTSTRAP "Build the Core bootstrap loader" ON)
+option(YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE "Export legacy yuki_bootstrap_call_module_v1 in bootstrap loader" OFF)
 option(YUKILINKER_CFI "Instrument the Core runtime with cross-DSO CFI" OFF)
 set(YUKILINKER_SANITIZER "" CACHE STRING "Optional NDK sanitizer")
 set(YUKILINKER_SUPPORTED_ABIS arm64-v8a armeabi-v7a x86 x86_64 riscv64)

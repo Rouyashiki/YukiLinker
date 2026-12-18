@@ -1916,12 +1916,20 @@ void abandon_operation(void* value) {
 // its opens were loading, and end the collection or create this thread had under way. What that
 // collection left Closing is retired by the next one. A longjmp out of a callback is not
 // supported.
+#if defined(YUKILINKER_RUNTIME)
+extern "C" __attribute__((
+    weak, visibility("hidden"))) void yukilinker_exception_abandon_current_thread(void) noexcept;
+#endif
+
 void abandon_callback_frames(void* innermost) {
   OperationGuard operation;
   abandon_exit_cleanup(pthread_self(), false);
 #if defined(YUKILINKER_RUNTIME)
   modules_abandon_thread(pthread_self());
   image_observer_abandon_thread(pthread_self());
+  if (yukilinker_exception_abandon_current_thread != nullptr) {
+    yukilinker_exception_abandon_current_thread();
+  }
 #endif
   abandon_waits();
   size_t admissions = 0;

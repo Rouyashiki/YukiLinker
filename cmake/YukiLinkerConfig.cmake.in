@@ -37,7 +37,7 @@ unset(_yukilinker_abi)
 # install(EXPORT) names imported targets after the raw target, so the exported
 # set carries YukiLinker::yukilinker_*. The documented names in this package are
 # the short ones, so re-expose them here.
-foreach(_yukilinker_target headers runtime bootstrap)
+foreach(_yukilinker_target headers runtime anonymous_core bootstrap)
   if(TARGET YukiLinker::yukilinker_${_yukilinker_target})
     if(NOT TARGET YukiLinker::${_yukilinker_target})
       add_library(YukiLinker::${_yukilinker_target} ALIAS

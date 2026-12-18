@@ -15,6 +15,10 @@
 #include "../internal/registry.hpp"
 #include "../internal/runtime_model.hpp"
 
+extern "C" __attribute__((weak)) void yukilinker_c_exception_prepare_fork(void);
+extern "C" __attribute__((weak)) void yukilinker_c_exception_after_fork_parent(void);
+extern "C" __attribute__((weak)) void yukilinker_c_exception_after_fork_child(pid_t parent_tid);
+
 extern "C" int __register_atfork(void (*prepare)(), void (*parent)(), void (*child)(), void* dso);
 
 namespace yukilinker::internal {
@@ -604,6 +608,7 @@ bool lock_for_fork(bool handler) {
   pthread_mutex_lock(&g_registry_mutex);
   pthread_mutex_lock(&g_metadata_mutex);
   pthread_mutex_lock(&g_key_mutex);
+  if (yukilinker_c_exception_prepare_fork != nullptr) yukilinker_c_exception_prepare_fork();
   g_fork_by_handler = handler;
   g_fork_brackets = 0;
   __atomic_store_n(&g_fork_owner, pthread_self(), __ATOMIC_RELAXED);
@@ -701,11 +706,15 @@ void unlock_after_fork(int child) {
 #if defined(__riscv) && __riscv_xlen == 64
   unlock_riscv_tlsdesc_spills_after_fork(child != 0, g_fork_tid);
 #endif
+  if (!child && yukilinker_c_exception_after_fork_parent != nullptr)
+    yukilinker_c_exception_after_fork_parent();
   pthread_mutex_unlock(&g_key_mutex);
   pthread_mutex_unlock(&g_metadata_mutex);
   pthread_mutex_unlock(&g_registry_mutex);
   pthread_mutex_unlock(&g_exit_mutex);
   if (child) {
+    if (yukilinker_c_exception_after_fork_child != nullptr)
+      yukilinker_c_exception_after_fork_child(g_fork_tid);
     abandon_exit_cleanup(pthread_self(), true);
     const uintptr_t depth = operation_depth();
     const auto recovered = recover_android_fork_mutex(&g_operation_mutex, depth);

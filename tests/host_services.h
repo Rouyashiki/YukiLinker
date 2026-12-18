@@ -72,7 +72,11 @@ static TEST_HOST_CALL int test_iterate(void* user,
                                        int (*visit)(struct dl_phdr_info*, size_t, void*),
                                        void* data) {
   (void)user;
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+  return yukilinker_c_core_system_iterate_phdr(visit, data);
+#else
   return dl_iterate_phdr(visit, data);
+#endif
 }
 static inline yukilinker_c_host_services test_host_services(void) {
   yukilinker_c_host_services services = {0};

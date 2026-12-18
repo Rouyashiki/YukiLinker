@@ -204,6 +204,7 @@ extern "C" uintptr_t* yuki_riscv_spill_pins;
 extern "C" uintptr_t yuki_riscv_spill_pin_chunks[];
 }  // namespace yukilinker::internal
 
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
 // Return a different value for the probe's key to simulate incompatible key storage.
 static thread_local bool redirect_spill_probe;
 static thread_local pthread_key_t last_created_spill_key;
@@ -213,6 +214,7 @@ extern "C" int __wrap_pthread_key_create(pthread_key_t* key, void (*destructor)(
   if (!result) last_created_spill_key = *key;
   return result;
 }
+#endif
 
 extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 extern "C" void* __wrap_mmap(void* address, size_t bytes, int prot, int flags, int fd, off_t off) {
@@ -427,8 +429,10 @@ inline void check_initial_spill_rollback(yukilinker::Runtime& runtime, const cha
              error.system_errno == EACCES && error.stage == YUKILINKER_C_RELOCATIONS &&
              error.relocation_type == R_RISCV_TLSDESC && !error.cleanup_incomplete);
       assert(thread_spill_allocations == count + (fail_shared ? 2u : 1u));
-      assert(!yukilinker::internal::yuki_riscv_spill_pins &&
-             pthread_setspecific(last_created_spill_key, value) == EINVAL);
+      assert(!yukilinker::internal::yuki_riscv_spill_pins);
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+      assert(pthread_setspecific(last_created_spill_key, value) == EINVAL);
+#endif
       const auto after = runtime.stats();
       assert(after && after.value.mapped_bytes == before.value.mapped_bytes &&
              slot.value() == value && *value == 97);
@@ -450,8 +454,10 @@ inline void check_initial_spill_rollback(yukilinker::Runtime& runtime, const cha
       assert((yukilinker::internal::yuki_riscv_spill_banks != nullptr) == fail_unmap);
     }
     assert(!yukilinker::internal::yuki_riscv_spill_banks &&
-           !yukilinker::internal::yuki_riscv_spill_pins &&
-           pthread_setspecific(last_created_spill_key, value) == EINVAL);
+           !yukilinker::internal::yuki_riscv_spill_pins);
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+    assert(pthread_setspecific(last_created_spill_key, value) == EINVAL);
+#endif
     const auto after = runtime.stats();
     assert(after && after.value.mapped_bytes == before.value.mapped_bytes &&
            slot.value() == value && *value == 97);
@@ -498,7 +504,9 @@ inline void check_spill_reserve_handoff(yukilinker::Runtime& runtime, const char
          }) == 0);
   auto wide = runtime.open_path(wide_path);
   assert(wide);
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
   state.spill = last_created_spill_key;
+#endif
   auto slot = wide.value.symbol<int* (*)()>("module_slot");
   assert(slot);
   pthread_t worker;
@@ -550,7 +558,9 @@ inline void exercise_riscv_spill_errors(yukilinker::Runtime& runtime, const char
   snprintf(path, sizeof(path), "%s/liblinker_lifecycle.so", directory);
   int status;
   check_initial_spill_rollback(runtime, directory, path, fail_mapping);
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
   check_spill_reserve_handoff(runtime, directory, path);
+#endif
   const pid_t child = fork();
   assert(child >= 0);
   if (!child) {
@@ -589,8 +599,8 @@ inline void exercise_riscv_spill_errors(yukilinker::Runtime& runtime, const char
       assert(slot);
       auto* bank = reinterpret_cast<char*>(yukilinker::internal::yuki_riscv_spill_banks);
       auto* owners = reinterpret_cast<uintptr_t*>(bank + YUKI_RVV_OWNERS);
-      const auto reserved = yukilinker::internal::yuki_riscv_spill_end -
-                            reinterpret_cast<uintptr_t>(bank);
+      const auto reserved =
+          yukilinker::internal::yuki_riscv_spill_end - reinterpret_cast<uintptr_t>(bank);
       if (single_bank) assert(reserved == spill_reservation_limit);
       for (unsigned i = 0; i < YUKI_RVV_SLOTS; ++i) owners[i] = 1;
       int* under_pressure = slot.value();
@@ -611,6 +621,7 @@ inline void exercise_riscv_spill_errors(yukilinker::Runtime& runtime, const char
     }
     assert(waitpid(limited, &status, 0) == limited && WIFEXITED(status) && !WEXITSTATUS(status));
   }
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
   redirect_spill_probe = true;
   auto incompatible = runtime.open_path(path);
   redirect_spill_probe = false;
@@ -619,6 +630,7 @@ inline void exercise_riscv_spill_errors(yukilinker::Runtime& runtime, const char
          layout_error.stage == YUKILINKER_C_RELOCATIONS && layout_error.system_errno == 0 &&
          layout_error.relocation_type == R_RISCV_TLSDESC && layout_error.offset &&
          !yukilinker::internal::yuki_riscv_spill_banks);
+#endif
   for (const auto [cause, code] : spill_mapping_errors) {
     spill_mapping_error = cause;
     auto result = runtime.open_path(path);
@@ -1240,8 +1252,8 @@ inline void check_riscv_spill_stats(yukilinker::Runtime& runtime, void*& fail_ma
   const size_t thread_bank = (thread_spill_mapping_bytes + page - 1) & ~(page - 1);
   const auto thread_count = __atomic_load_n(&thread_spill_allocations, __ATOMIC_RELAXED);
   auto* reservation = reinterpret_cast<char*>(yukilinker::internal::yuki_riscv_spill_banks);
-  const auto reserved = yukilinker::internal::yuki_riscv_spill_end -
-                        reinterpret_cast<uintptr_t>(reservation);
+  const auto reserved =
+      yukilinker::internal::yuki_riscv_spill_end - reinterpret_cast<uintptr_t>(reservation);
   char* second = spill_successor(reservation);
   assert(reserved && second && thread_count);
   const auto check = [&](size_t expected) {

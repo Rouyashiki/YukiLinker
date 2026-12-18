@@ -507,6 +507,7 @@ extern "C" [[gnu::visibility("default")]] void yuki_bootstrap_tango(uint32_t got
 }
 #endif
 
+#if defined(YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE)
 // Bionic selects the dlopen namespace from its caller. Resolve and retain from
 // this registered DSO, before the adopting Core drops its original reference.
 extern "C" __attribute__((visibility("default"), noinline, disable_tail_calls)) void*
@@ -530,3 +531,4 @@ yuki_bootstrap_retain_module_bridge_v1() noexcept {
   // and verify the export before accepting its existing reference.
   return retain(sizeof(void*) == 8 ? "libyloader64.so" : "libyloader32.so");
 }
+#endif

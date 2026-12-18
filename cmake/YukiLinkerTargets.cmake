@@ -40,6 +40,17 @@ else()
   message(FATAL_ERROR "YUKILINKER_SUPPORTED_ABIS lists ${CMAKE_ANDROID_ARCH_ABI} without sources")
 endif()
 
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+  set(YUKILINKER_ANONYMOUS_ARCH_SOURCES src/arch/arm64/self_unmap.S)
+  set(YUKILINKER_ANONYMOUS_WRAP_EXIDX)
+elseif(CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+  set(YUKILINKER_ANONYMOUS_ARCH_SOURCES src/arch/arm32/self_unmap.S)
+  set(YUKILINKER_ANONYMOUS_WRAP_EXIDX -Wl,--wrap=dl_unwind_find_exidx -Wl,-u,__wrap_dl_unwind_find_exidx)
+else()
+  set(YUKILINKER_ANONYMOUS_ARCH_SOURCES)
+  set(YUKILINKER_ANONYMOUS_WRAP_EXIDX)
+endif()
+
 add_library(yukilinker_headers INTERFACE)
 add_library(YukiLinker::headers ALIAS yukilinker_headers)
 target_include_directories(yukilinker_headers INTERFACE
@@ -73,6 +84,13 @@ set(YUKILINKER_RUNTIME_SOURCES
   src/api/image_observer.cpp
   src/api/owner_api.cpp
   src/api/module_api.cpp
+  src/bionic/caller_anchor.cpp
+  src/bionic/cfi_shadow.cpp
+  src/bionic/exit_cleanup.cpp
+  src/bionic/linker_syms.cpp
+  src/bionic/maps_spoof.cpp
+  src/bionic/proc_maps.cpp
+  src/bionic/solist.cpp
   src/dependency/host_imports.cpp
   src/enumeration/phdr_bridge.cpp
   src/enumeration/program_headers.cpp
@@ -87,7 +105,10 @@ set(_yl_no_exceptions_options -fno-exceptions
   "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_LIST_DIR}/../src/no_exceptions.hpp>")
 set(YUKILINKER_RUNTIME_OPTIONS
   -fPIC -Os -g ${_yl_no_exceptions_options} -fno-rtti -fno-stack-protector -fno-c++-static-destructors
-  -ffunction-sections -fdata-sections -fvisibility=hidden ${YUKILINKER_BRANCH_PROTECTION})
+  -ffunction-sections -fdata-sections -fvisibility=hidden
+  "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/yukilinker"
+  "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=/yukilinker/build"
+  ${YUKILINKER_BRANCH_PROTECTION})
 set(YUKILINKER_RUNTIME_LINK_OPTIONS -Wl,--gc-sections -Wl,--as-needed
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 if(YUKILINKER_SANITIZER)
@@ -127,9 +148,35 @@ target_compile_definitions(yukilinker_runtime PRIVATE ${YUKILINKER_RUNTIME_DEFIN
 target_compile_options(yukilinker_runtime PRIVATE ${YUKILINKER_RUNTIME_OPTIONS})
 target_link_options(yukilinker_runtime INTERFACE ${YUKILINKER_RUNTIME_LINK_OPTIONS})
 
+set(YUKILINKER_ANONYMOUS_CORE_SOURCES
+  src/core/core_bindings.cpp
+  src/core/loader_handoff.cpp
+  ${YUKILINKER_ANONYMOUS_ARCH_SOURCES})
+list(TRANSFORM YUKILINKER_ANONYMOUS_CORE_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+set(YUKILINKER_ANONYMOUS_CORE_DEFINITIONS ${YUKILINKER_RUNTIME_DEFINITIONS})
+set(YUKILINKER_ANONYMOUS_CORE_OPTIONS ${YUKILINKER_RUNTIME_OPTIONS})
+set(YUKILINKER_ANONYMOUS_CORE_LINK_OPTIONS
+  -Wl,--wrap=dl_iterate_phdr -Wl,-u,__wrap_dl_iterate_phdr
+  -Wl,--wrap=pthread_key_create -Wl,-u,__wrap_pthread_key_create
+  -Wl,--wrap=pthread_key_delete -Wl,-u,__wrap_pthread_key_delete
+  ${YUKILINKER_ANONYMOUS_WRAP_EXIDX})
+
+add_library(yukilinker_anonymous_core STATIC ${YUKILINKER_ANONYMOUS_CORE_SOURCES})
+add_library(YukiLinker::anonymous_core ALIAS yukilinker_anonymous_core)
+set_target_properties(yukilinker_anonymous_core PROPERTIES
+  OUTPUT_NAME "ylcore${YUKILINKER_ABI_SUFFIX}" POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+  INTERFACE_YUKILINKER_RUNTIME_FORM archive)
+set_property(TARGET yukilinker_anonymous_core APPEND PROPERTY COMPATIBLE_INTERFACE_STRING YUKILINKER_RUNTIME_FORM)
+target_link_libraries(yukilinker_anonymous_core PUBLIC YukiLinker::runtime)
+target_compile_definitions(yukilinker_anonymous_core PRIVATE ${YUKILINKER_ANONYMOUS_CORE_DEFINITIONS})
+target_compile_options(yukilinker_anonymous_core PRIVATE ${YUKILINKER_ANONYMOUS_CORE_OPTIONS})
+target_link_options(yukilinker_anonymous_core INTERFACE ${YUKILINKER_ANONYMOUS_CORE_LINK_OPTIONS})
+
 # Functions called from a consumer directory must not depend on that directory's variables.
 foreach(setting SOURCES DEFINITIONS OPTIONS LINK_OPTIONS)
   set_property(GLOBAL PROPERTY YUKILINKER_RUNTIME_${setting} "${YUKILINKER_RUNTIME_${setting}}")
+  set_property(GLOBAL PROPERTY YUKILINKER_ANONYMOUS_CORE_${setting} "${YUKILINKER_ANONYMOUS_CORE_${setting}}")
 endforeach()
 foreach(setting SOURCES OPTIONS)
   set_property(GLOBAL PROPERTY YUKILINKER_BRIDGE_${setting} "${YUKILINKER_BRIDGE_${setting}}")
@@ -141,7 +188,11 @@ if(YUKILINKER_BUILD_BOOTSTRAP)
   set_target_properties(yukilinker_bootstrap_exception_bridge PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION FALSE)
   target_compile_options(yukilinker_bootstrap_exception_bridge PRIVATE ${YUKILINKER_BRIDGE_OPTIONS})
-  target_compile_definitions(yukilinker_bootstrap_exception_bridge PRIVATE YUKILINKER_BOOTSTRAP_BRIDGE=1)
+  target_compile_definitions(yukilinker_bootstrap_exception_bridge PRIVATE YUKILINKER_BOOTSTRAP=1)
+  if(YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE)
+    target_compile_definitions(yukilinker_bootstrap_exception_bridge PRIVATE
+      YUKILINKER_BOOTSTRAP_BRIDGE=1 YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE=1)
+  endif()
   add_library(yukilinker_bootstrap SHARED
     src/bootstrap/bootstrap_loader.cpp src/bootstrap/legacy_packet.cpp
     ${YUKILINKER_LOADER_SOURCES} $<TARGET_OBJECTS:yukilinker_bootstrap_exception_bridge>)
@@ -151,6 +202,9 @@ if(YUKILINKER_BUILD_BOOTSTRAP)
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   target_link_libraries(yukilinker_bootstrap PUBLIC YukiLinker::headers PRIVATE dl c++abi)
   target_compile_definitions(yukilinker_bootstrap PRIVATE YUKILINKER_FULL=0 YUKILINKER_BOOTSTRAP=1)
+  if(YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE)
+    target_compile_definitions(yukilinker_bootstrap PRIVATE YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE=1)
+  endif()
   target_compile_options(yukilinker_bootstrap PRIVATE
     -fPIC -Os -g ${_yl_no_exceptions_options} -fno-rtti -fno-stack-protector -fno-c++-static-destructors
     -ffunction-sections -fdata-sections -fvisibility=hidden ${YUKILINKER_BRANCH_PROTECTION})

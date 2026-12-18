@@ -12,8 +12,8 @@ extern "C" uint32_t yukilinker_c_abi_version(void) { return YUKILINKER_C_ABI_VER
 extern "C" uint32_t yukilinker_c_has_feature(uint32_t feature) {
   return (feature >= YUKILINKER_C_FEATURE_PACKED_RELOCS &&
           feature <= YUKILINKER_C_FEATURE_CONTROLLED_FORK) ||
-         feature == YUKILINKER_C_FEATURE_IMAGE_OBSERVER ||
-         feature == YUKILINKER_C_FEATURE_DEFERRED_INIT;
+         (feature >= YUKILINKER_C_FEATURE_IMAGE_OBSERVER &&
+          feature <= YUKILINKER_C_FEATURE_ANONYMOUS_CORE);
 }
 
 extern "C" yukilinker_c_runtime* yukilinker_c_runtime_create(

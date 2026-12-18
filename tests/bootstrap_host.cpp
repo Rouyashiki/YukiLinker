@@ -574,6 +574,13 @@ void check_registered_exception_bridge(bool memfd = false) {
     loader = dlopen(loader_name, RTLD_NOW | RTLD_LOCAL);
   }
   assert(loader);
+#if !defined(YUKILINKER_TEST_LEGACY_BRIDGE)
+  assert(dlsym(loader, "yuki_bootstrap_call_module_v1") == nullptr);
+  assert(dlsym(loader, "yuki_bootstrap_retain_module_bridge_v1") == nullptr);
+  assert(dlclose(loader) == 0);
+  if (backing >= 0) assert(close(backing) == 0);
+  return;
+#else
   using Bridge =
       bool (*)(const void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t*) noexcept;
   auto bridge = reinterpret_cast<Bridge>(dlsym(loader, "yuki_bootstrap_call_module_v1"));
@@ -625,6 +632,7 @@ void check_registered_exception_bridge(bool memfd = false) {
   // Keep their code mapped until the throwing thread has drained its callbacks.
   assert(pthread_join(thread, nullptr) == 0 && test.cleaned == 4);
   assert(dlclose(module) == 0 && dlclose(retained) == 0 && mapped() == 0);
+#endif
 }
 
 int system_image(dl_phdr_info* info, size_t, void* value) {

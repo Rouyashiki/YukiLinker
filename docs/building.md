@@ -12,10 +12,11 @@ cmake --build out/arm64
 cmake --install out/arm64 --prefix "$PWD/out/install"
 ```
 
-Each ABI installs two production libraries under `lib/<abi>/`. The public
-headers are directly under `include/`. All five ABIs can share an installation
-prefix because exported CMake targets use separate ABI directories. The library
-filename suffix gives the pointer width. The ABI directory identifies the instruction set.
+Each ABI installs three production libraries under `lib/<abi>/` (`libylrt*`,
+`libylcore*`, and `libyloader*`). The public headers are directly under
+`include/`. All five ABIs can share an installation prefix because exported
+CMake targets use separate ABI directories. The library filename suffix gives
+the pointer width. The ABI directory identifies the instruction set.
 
 ## Archive consumption
 
@@ -60,16 +61,19 @@ Runtime business code is compiled with `-fno-exceptions` and a forced header
 that rejects accidental exception enablement. The sole exception is
 `src/runtime/module_exception_bridge.cpp`: its isolated, non-LTO object uses
 `-fexceptions` to catch exceptions escaping external module callbacks. It
-contains no internal throws or allocating diagnostics. Both integration forms
-link the C++ exception ABI support privately; they do not change the host's
-exception flags. Sanitizers still instrument the bridge, while CFI does not
-instrument its assembly call trampoline.
+contains no internal throws or allocating diagnostics. On Android, it also
+supplies `pthread_key_t`-backed hidden `__cxa_get_globals` /
+`__cxa_get_globals_fast` definitions so `libyloader` and anonymous Cores
+stay free of both `PT_TLS` and compiler-rt `emutls`. Both integration forms link the C++ exception ABI support
+privately; they do not change the host's exception flags. Sanitizers still
+instrument the bridge, while CFI does not instrument its assembly call trampoline.
 
 ## Build options
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `YUKILINKER_BUILD_BOOTSTRAP` | `ON` | Build the shared Core loader |
+| `YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE` | `OFF` | Export legacy `yuki_bootstrap_call_module_v1` in bootstrap loader |
 | `YUKILINKER_CFI` | `OFF` | Instrument runtime for a system-loaded CFI Core (API 27+) |
 | `YUKILINKER_SANITIZER` | empty | Select NDK address, hwaddress, undefined or thread instrumentation. YukiLinker does not support HWASan on `riscv64`. |
 

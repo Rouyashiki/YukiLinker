@@ -5,12 +5,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,6 +36,15 @@ _Static_assert(sizeof(yukilinker_c_image_observer_notice) == 32 + 6 * sizeof(voi
                "image observer notice layout");
 _Static_assert(sizeof(yukilinker_c_image_observer_services) == 8 + 2 * sizeof(void*),
                "image observer services layout");
+_Static_assert(sizeof(yukilinker_c_bionic_identity) == 16 &&
+                   _Alignof(yukilinker_c_bionic_identity) == 8,
+               "bionic identity layout");
+_Static_assert(sizeof(yukilinker_c_bionic_exit_result) >= 16 + 2 * sizeof(size_t),
+               "bionic exit result layout");
+
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()
+#endif
 
 #if !defined(YUKILINKER_TEST_CFI)
 struct observer_state {
@@ -482,6 +493,230 @@ static void check_module_exceptions(yukilinker_c_runtime* runtime, const char* d
 }
 #endif
 
+static size_t mock_exit_appends = 0;
+static size_t mock_exit_finalizes = 0;
+static size_t mock_exit_fail_after = SIZE_MAX;
+
+static int mock_exit_append(void (*cb)(void*), void* arg, void* dso) {
+  (void)arg;
+  (void)dso;
+  assert(cb != NULL);
+  if (mock_exit_appends >= mock_exit_fail_after) {
+    errno = ENOMEM;
+    return -1;
+  }
+  ++mock_exit_appends;
+  return 0;
+}
+
+static void mock_exit_finalize(void* dso) {
+  assert(dso != NULL);
+  ++mock_exit_finalizes;
+}
+
+static void mock_exit_release(void* ptr) { (void)ptr; }
+
+static uintptr_t boundary_probe_callback(uintptr_t arg0, uintptr_t arg1, uintptr_t arg2,
+                                         uintptr_t arg3) {
+  (void)arg1;
+  (void)arg2;
+  (void)arg3;
+  assert(yukilinker_c_exception_boundary_active());
+  return arg0 + 7U;
+}
+
+static uintptr_t boundary_fork_callback(uintptr_t arg0, uintptr_t arg1, uintptr_t arg2,
+                                        uintptr_t arg3) {
+  (void)arg0;
+  (void)arg1;
+  (void)arg2;
+  (void)arg3;
+  assert(yukilinker_c_exception_boundary_active());
+  const pid_t parent_tid = (pid_t)syscall(SYS_gettid);
+  sigset_t before_mask;
+  assert(pthread_sigmask(SIG_SETMASK, NULL, &before_mask) == 0);
+  yukilinker_c_exception_prepare_fork();
+  const pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    yukilinker_c_exception_after_fork_child(parent_tid);
+    yukilinker_c_exception_after_fork_child(0);
+    sigset_t child_mask;
+    if (pthread_sigmask(SIG_SETMASK, NULL, &child_mask) != 0) _exit(71);
+    if (!sigismember(&before_mask, SIGSEGV) && sigismember(&child_mask, SIGSEGV)) _exit(72);
+    if (!sigismember(&before_mask, SIGUSR1) && sigismember(&child_mask, SIGUSR1)) _exit(73);
+    if (!yukilinker_c_exception_boundary_active()) _exit(74);
+    _exit(0);
+  }
+  yukilinker_c_exception_after_fork_parent();
+  sigset_t parent_mask;
+  assert(pthread_sigmask(SIG_SETMASK, NULL, &parent_mask) == 0);
+  assert(sigismember(&before_mask, SIGSEGV) || !sigismember(&parent_mask, SIGSEGV));
+  assert(sigismember(&before_mask, SIGUSR1) || !sigismember(&parent_mask, SIGUSR1));
+  int st = 0;
+  assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  return 99U;
+}
+
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+static void* core_fork_peer_probe(void* opaque) {
+  int* ok = (int*)opaque;
+  *ok = (!yukilinker_c_core_runtime_profile_ready(0x1000U, 0x1000U) &&
+         !yukilinker_c_core_runtime_closed() && yukilinker_c_core_retirement_unmap() == NULL)
+            ? 1
+            : 0;
+  return NULL;
+}
+#endif
+
+static void check_bionic_and_boundary(const char* directory) {
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_BIONIC_UTILITIES) == 1);
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_EXCEPTION_BOUNDARY) == 1);
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_ANONYMOUS_CORE) == 1);
+
+  assert(!yukilinker_c_bionic_configure(NULL));
+  yukilinker_c_bionic_config cfg = {0};
+  cfg.size = sizeof(cfg);
+  cfg.version = YUKILINKER_C_BIONIC_CONFIG_VERSION;
+  assert(yukilinker_c_bionic_configure(&cfg));
+  assert(strcmp(yukilinker_c_bionic_stage_name(YUKILINKER_C_BIONIC_STAGE_LINKER), "linker") == 0);
+  assert(strcmp(yukilinker_c_bionic_error_name(YUKILINKER_C_BIONIC_NONE), "none") == 0);
+  assert(yukilinker_c_bionic_name_anonymous_exec(NULL) == 0);
+  assert(yukilinker_c_bionic_hide_from_solist("") == 0);
+  assert(yukilinker_c_bionic_drop_module_from_solist("", true, true) == 0);
+  yukilinker_c_bionic_reclaim_cfi_shadow(0, 4096U);
+  yukilinker_c_bionic_sync_cfi_shadow(0x1000U, 0x1000U, 4096U);
+
+  yukilinker_c_bionic_exit_services services = {mock_exit_append, mock_exit_finalize,
+                                                mock_exit_release};
+  yukilinker_c_bionic_exit_result exit_res = {0};
+  mock_exit_appends = 0;
+  mock_exit_finalizes = 0;
+  mock_exit_fail_after = SIZE_MAX;
+  yukilinker_c_bionic_compact_exit_handlers_with_services(&services, 4096U, &exit_res);
+  assert(exit_res.status == YUKILINKER_C_BIONIC_EXIT_COMPLETE);
+  assert(exit_res.requested > 0 && exit_res.registered == exit_res.requested);
+  assert(mock_exit_finalizes == 1 && mock_exit_appends == exit_res.requested);
+
+  mock_exit_appends = 0;
+  mock_exit_finalizes = 0;
+  mock_exit_fail_after = 2U;
+  yukilinker_c_bionic_compact_exit_handlers_with_services(&services, 4096U, &exit_res);
+  assert(exit_res.status == YUKILINKER_C_BIONIC_EXIT_REGISTRATION_FAILED);
+  assert(exit_res.registered == 2U && mock_exit_finalizes == 1);
+
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+  assert(yukilinker_c_core_finish_runtime_retirement() == EINVAL);
+  {
+    assert(yukilinker_c_core_prepare_fork());
+    pthread_t peer;
+    int peer_ok = 0;
+    assert(pthread_create(&peer, NULL, core_fork_peer_probe, &peer_ok) == 0);
+    assert(pthread_join(peer, NULL) == 0 && peer_ok == 1);
+    yukilinker_c_core_after_fork_parent();
+    pid_t core_child = fork();
+    assert(core_child >= 0);
+    if (core_child == 0) {
+      yukilinker_c_core_after_fork_child();
+      assert(yukilinker_c_core_finish_runtime_retirement() == EINVAL);
+      _exit(0);
+    }
+    int core_st = 0;
+    assert(waitpid(core_child, &core_st, 0) == core_child && WIFEXITED(core_st) &&
+           WEXITSTATUS(core_st) == 0);
+  }
+#endif
+  {
+    /* Verify PROT_NONE empty-file anonymization does not SIGBUS and keeps PROT_NONE. */
+    char tmp_path[] = "/data/local/tmp/yl_prot_none_XXXXXX";
+    int tmp_fd = mkstemp(tmp_path);
+    if (tmp_fd >= 0) {
+      unlink(tmp_path);
+      void* p = mmap(NULL, 4096U, PROT_NONE, MAP_PRIVATE, tmp_fd, 0);
+      assert(p != MAP_FAILED);
+      assert(yukilinker_c_bionic_spoof_fd_maps(tmp_fd, true) >= 1);
+      FILE* maps = fopen("/proc/self/maps", "re");
+      assert(maps != NULL);
+      char* line = NULL;
+      size_t cap = 0;
+      char needle[32];
+      snprintf(needle, sizeof(needle), "%llx-", (unsigned long long)(uintptr_t)p);
+      int matched = 0;
+      while (getline(&line, &cap, maps) >= 0) {
+        if (strncmp(line, needle, strlen(needle)) == 0) {
+          assert(strstr(line, "---p") != NULL);
+          matched = 1;
+          break;
+        }
+      }
+      free(line);
+      fclose(maps);
+      assert(matched == 1);
+      assert(munmap(p, 4096U) == 0);
+      close(tmp_fd);
+    }
+    /* Verify execute-only empty-file anonymization does not crash when supported. */
+    char xo_path[] = "/data/local/tmp/yl_prot_exec_XXXXXX";
+    int xo_fd = mkstemp(xo_path);
+    if (xo_fd >= 0) {
+      unlink(xo_path);
+      void* xp = mmap(NULL, 4096U, PROT_EXEC, MAP_PRIVATE, xo_fd, 0);
+      if (xp != MAP_FAILED) {
+        (void)yukilinker_c_bionic_spoof_fd_maps(xo_fd, true);
+        assert(munmap(xp, 4096U) == 0);
+      }
+      close(xo_fd);
+    }
+    /* Verify multi-VMA anonymous exec naming completes after closing /proc/self/maps. */
+    void* exec_pages = mmap(NULL, 8192U, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (exec_pages != MAP_FAILED) {
+      (void)yukilinker_c_bionic_name_anonymous_exec("yl_test_exec");
+      assert(munmap(exec_pages, 8192U) == 0);
+    }
+  }
+  assert(!yukilinker_c_exception_boundary_active());
+  uintptr_t (*probe_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t) = boundary_probe_callback;
+  void* probe_ptr = NULL;
+  memcpy(&probe_ptr, &probe_fn, sizeof(probe_ptr));
+  uintptr_t out = 0;
+  assert(yukilinker_c_call_module(probe_ptr, 35U, 0, 0, 0, &out) && out == 42U);
+  assert(!yukilinker_c_exception_boundary_active());
+  uintptr_t (*fork_probe_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t) = boundary_fork_callback;
+  void* fork_probe_ptr = NULL;
+  memcpy(&fork_probe_ptr, &fork_probe_fn, sizeof(fork_probe_ptr));
+  out = 0;
+  assert(yukilinker_c_call_module(fork_probe_ptr, 0, 0, 0, 0, &out) && out == 99U);
+  assert(!yukilinker_c_exception_boundary_active());
+
+#if defined(YUKILINKER_TEST_EXCEPTIONS) && !defined(YUKILINKER_TEST_CFI)
+#if defined(__ANDROID__)
+  {
+    extern void* __cxa_get_globals_fast(void);
+    assert(__cxa_get_globals_fast() == NULL);
+  }
+#endif
+  char ex_path[4096];
+  snprintf(ex_path, sizeof(ex_path), "%s/liblinker_exceptions.so", directory);
+  void* ex_mod = dlopen(ex_path, RTLD_NOW | RTLD_LOCAL);
+  assert(ex_mod != NULL);
+  void* ex_four = dlsym(ex_mod, "exception_four");
+  assert(ex_four != NULL);
+  int cleaned = 0;
+  uintptr_t val = 19U;
+  assert(yukilinker_c_call_module(ex_four, 0, 20U, 22U, (uintptr_t)&cleaned, &val) && val == 42U);
+  val = 19U;
+  assert(yukilinker_c_call_module(ex_four, 1U, 0, 0, (uintptr_t)&cleaned, &val) && val == 73U);
+  val = 19U;
+  assert(!yukilinker_c_call_module(ex_four, 2U, 0, 0, (uintptr_t)&cleaned, &val) && val == 19U);
+  assert(yukilinker_c_exception_caught());
+  assert(cleaned == 3);
+  assert(!yukilinker_c_exception_boundary_active());
+  assert(dlclose(ex_mod) == 0);
+#else
+  (void)directory;
+#endif
+}
+
 __attribute__((visibility("default"))) int yukilinker_test_run(const char* directory) {
   assert(yukilinker_c_abi_version() == 1);
   assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_RUNTIME_OWNER));
@@ -553,6 +788,7 @@ __attribute__((visibility("default"))) int yukilinker_test_run(const char* direc
 #endif
   assert(yukilinker_c_runtime_destroy(runtime));
   assert(!yukilinker_c_runtime_destroy(runtime));
+  check_bionic_and_boundary(directory);
   puts("PASS C API and module ownership");
   return 0;
 }

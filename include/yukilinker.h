@@ -4,10 +4,26 @@
 #ifndef YUKILINKER_H
 #define YUKILINKER_H
 
+#if defined(__ANDROID__)
+#include <android/dlext.h>
+#else
+#if defined(__has_include)
+#if __has_include(<android/dlext.h>)
+#include <android/dlext.h>
+#define YUKILINKER_HAS_ANDROID_DLEXT_H 1
+#endif
+#endif
+#if !defined(YUKILINKER_HAS_ANDROID_DLEXT_H)
+typedef struct android_dlextinfo android_dlextinfo;
+#endif
+#undef YUKILINKER_HAS_ANDROID_DLEXT_H
+#endif
 #include <dlfcn.h>
+#include <link.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define YUKILINKER_VERSION_MAJOR 1
 #define YUKILINKER_VERSION_MINOR 0
@@ -610,7 +626,6 @@ typedef struct yukilinker_c_native_origin {
   uint64_t libc_base, libc_anchor;
   char libc_path[256];
 } yukilinker_c_native_origin;
-#undef YUKILINKER_ALIGN8
 #define YUKILINKER_C_NATIVE_LOADER_RETAINED 1U
 #define YUKILINKER_C_NATIVE_LOADER_ADOPTED 2U
 #define YUKILINKER_C_NATIVE_LOADER_RETURNED 4U
@@ -672,6 +687,7 @@ YUKILINKER_CORE_EXPORT bool zygisk_adopt_anonymous_image(uintptr_t, size_t, void
 YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_handoff_ready(void);
 YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_take_dependencies(void* const*, size_t);
 YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_finish_handoff(bool);
+YUKILINKER_CORE_EXPORT bool zygisk_adopt_bootstrap_handles(void*, void*);
 YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_bind_native_v1(const yukilinker_c_native_services*);
 YUKILINKER_CORE_EXPORT void zygisk_finalize_loader(int, int);
 #if defined(__arm__)
@@ -730,7 +746,10 @@ enum yukilinker_c_feature {
   YUKILINKER_C_FEATURE_TRUSTED_HANDOFF = 27,
   YUKILINKER_C_FEATURE_CONTROLLED_FORK = 28,
   YUKILINKER_C_FEATURE_IMAGE_OBSERVER = 32,
-  YUKILINKER_C_FEATURE_DEFERRED_INIT = 33
+  YUKILINKER_C_FEATURE_DEFERRED_INIT = 33,
+  YUKILINKER_C_FEATURE_BIONIC_UTILITIES = 34,
+  YUKILINKER_C_FEATURE_EXCEPTION_BOUNDARY = 35,
+  YUKILINKER_C_FEATURE_ANONYMOUS_CORE = 36
 };
 
 /* Pure queries: no allocation, runtime state, TLS keys or atfork registration. */
@@ -1004,6 +1023,253 @@ typedef struct yukilinker_c_image_observer_services {
  * from PRE_UNMAP retains the mapping for a later close/collection retry. */
 YUKILINKER_C_API uint32_t yukilinker_c_image_observer_bind(
     yukilinker_c_runtime* runtime, const yukilinker_c_image_observer_services* services);
+
+/* Android Bionic linker utilities, caller-anchor verification, solist management,
+ * CFI shadow reclamation, maps anonymization and exit handler compaction. */
+enum yukilinker_c_bionic_stage {
+  YUKILINKER_C_BIONIC_STAGE_LINKER = 0,
+  YUKILINKER_C_BIONIC_STAGE_ANCHOR = 1,
+  YUKILINKER_C_BIONIC_STAGE_REVALIDATE = 2,
+  YUKILINKER_C_BIONIC_STAGE_LOAD = 3
+};
+
+enum yukilinker_c_bionic_error {
+  YUKILINKER_C_BIONIC_NONE = 0,
+  YUKILINKER_C_BIONIC_MAPS_UNAVAILABLE = 1,
+  YUKILINKER_C_BIONIC_INVALID_ELF = 2,
+  YUKILINKER_C_BIONIC_IDENTITY_MISMATCH = 3,
+  YUKILINKER_C_BIONIC_SYMBOL_UNAVAILABLE = 4,
+  YUKILINKER_C_BIONIC_SYMBOL_AMBIGUOUS = 5,
+  YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE = 6,
+  YUKILINKER_C_BIONIC_ANCHOR_AMBIGUOUS = 7,
+  YUKILINKER_C_BIONIC_LOADER_FAILURE = 8
+};
+
+typedef struct yukilinker_c_bionic_failure {
+  uint32_t stage;
+  uint32_t error;
+  int32_t system_error;
+} yukilinker_c_bionic_failure;
+
+typedef struct yukilinker_c_bionic_identity {
+  YUKILINKER_ALIGN8 uint64_t device;
+  uint64_t inode;
+} yukilinker_c_bionic_identity;
+
+typedef struct yukilinker_c_bionic_object {
+  yukilinker_c_bionic_identity identity;
+  uintptr_t bias;
+  uintptr_t base;
+  char path[512];
+} yukilinker_c_bionic_object;
+
+typedef void* (*yukilinker_c_bionic_open_ext)(const char*, int, const android_dlextinfo*,
+                                              const void*);
+typedef int (*yukilinker_c_bionic_iterate)(int (*)(struct dl_phdr_info*, size_t, void*), void*);
+typedef int (*yukilinker_c_bionic_address_info)(const void*, Dl_info*);
+typedef void* (*yukilinker_c_bionic_lookup)(void*, const char*, const void*);
+typedef void* (*yukilinker_c_bionic_lookup_version)(void*, const char*, const char*, const void*);
+
+typedef struct yukilinker_c_bionic_loader_api {
+  yukilinker_c_bionic_open_ext open;
+  yukilinker_c_bionic_iterate iterate;
+  yukilinker_c_bionic_address_info address_info;
+  yukilinker_c_bionic_lookup lookup;
+  yukilinker_c_bionic_lookup_version lookup_version;
+  yukilinker_c_bionic_object linker;
+  YUKILINKER_ALIGN8 uint64_t file_offsets[5];
+} yukilinker_c_bionic_loader_api;
+
+typedef struct yukilinker_c_bionic_caller_context {
+  yukilinker_c_bionic_loader_api api;
+  yukilinker_c_bionic_object libc;
+  uintptr_t anchor;
+  uintptr_t segment_end;
+  YUKILINKER_ALIGN8 uint64_t file_offset;
+  uintptr_t reference;
+  YUKILINKER_ALIGN8 uint64_t reference_offset;
+} yukilinker_c_bionic_caller_context;
+
+typedef struct yukilinker_c_bionic_load_result {
+  void* handle;
+  yukilinker_c_bionic_failure failure;
+  char loader_error[256];
+  yukilinker_c_bionic_caller_context context;
+} yukilinker_c_bionic_load_result;
+
+#define YUKILINKER_C_BIONIC_CONFIG_VERSION 1U
+
+typedef struct yukilinker_c_bionic_config {
+  uint32_t size;
+  uint32_t version;
+  void* user;
+  int (*system_iterate_phdr)(int (*)(struct dl_phdr_info*, size_t, void*), void*);
+  yukilinker_c_host_log log;
+} yukilinker_c_bionic_config;
+
+typedef struct yukilinker_c_bionic_soinfo_layout {
+  size_t base_offset;
+  size_t size_offset;
+  size_t next_offset;
+  size_t ctor_offset;
+  bool valid;
+} yukilinker_c_bionic_soinfo_layout;
+
+enum yukilinker_c_bionic_exit_status {
+  YUKILINKER_C_BIONIC_EXIT_COMPLETE = 0,
+  YUKILINKER_C_BIONIC_EXIT_UNAVAILABLE = 1,
+  YUKILINKER_C_BIONIC_EXIT_REGISTRATION_FAILED = 2
+};
+
+typedef struct yukilinker_c_bionic_exit_result {
+  uint32_t status;
+  int32_t error;
+  size_t requested;
+  size_t registered;
+  YUKILINKER_ALIGN8 uint64_t elapsed_us;
+} yukilinker_c_bionic_exit_result;
+
+typedef struct yukilinker_c_bionic_exit_services {
+  int (*append)(void (*)(void*), void*, void*);
+  void (*finalize)(void*);
+  void (*release)(void*);
+} yukilinker_c_bionic_exit_services;
+
+YUKILINKER_C_API bool yukilinker_c_bionic_configure(const yukilinker_c_bionic_config* config);
+YUKILINKER_C_API bool yukilinker_c_bionic_prepare_caller(
+    yukilinker_c_bionic_caller_context* context, yukilinker_c_bionic_failure* failure);
+YUKILINKER_C_API void yukilinker_c_bionic_load(const char* path, int flags,
+                                               const android_dlextinfo* ext,
+                                               yukilinker_c_bionic_load_result* result);
+YUKILINKER_C_API const char* yukilinker_c_bionic_stage_name(uint32_t stage);
+YUKILINKER_C_API const char* yukilinker_c_bionic_error_name(uint32_t error);
+YUKILINKER_C_API bool yukilinker_c_bionic_probe_soinfo_layout(
+    yukilinker_c_bionic_soinfo_layout* out);
+YUKILINKER_C_API void yukilinker_c_bionic_reclaim_cfi_shadow(uintptr_t start, size_t size);
+YUKILINKER_C_API void yukilinker_c_bionic_sync_cfi_shadow(uintptr_t old_start, uintptr_t new_start,
+                                                          size_t size);
+YUKILINKER_C_API bool yukilinker_c_bionic_prepare_linker(void);
+YUKILINKER_C_API int yukilinker_c_bionic_hide_from_solist(const char* path_substr);
+YUKILINKER_C_API int yukilinker_c_bionic_drop_module_from_solist(const char* path_substr,
+                                                                 bool dry_run, bool keep_mapped);
+YUKILINKER_C_API int yukilinker_c_bionic_drop_lib_containing(uintptr_t addr, bool keep_mapped);
+YUKILINKER_C_API int yukilinker_c_bionic_release_lib_containing(uintptr_t addr);
+YUKILINKER_C_API bool yukilinker_c_bionic_close_and_clean(void* handle, uintptr_t anchor,
+                                                          bool quiet);
+YUKILINKER_C_API int yukilinker_c_bionic_spoof_loaded_object_maps(uintptr_t address,
+                                                                  bool private_only);
+YUKILINKER_C_API int yukilinker_c_bionic_spoof_virtual_maps(const char* path_substr,
+                                                            bool private_only);
+YUKILINKER_C_API int yukilinker_c_bionic_spoof_fd_maps(int fd, bool private_only);
+/* On Linux kernels older than 5.17, anon_name must remain valid for the mapping lifetime. */
+YUKILINKER_C_API int yukilinker_c_bionic_name_anonymous_exec(const char* anon_name);
+YUKILINKER_C_API void yukilinker_c_bionic_compact_exit_handlers(
+    yukilinker_c_bionic_exit_result* result);
+YUKILINKER_C_API void yukilinker_c_bionic_compact_exit_handlers_with_services(
+    const yukilinker_c_bionic_exit_services* services, size_t page_size,
+    yukilinker_c_bionic_exit_result* result);
+
+/* Thread-scoped module exception boundary (lock-free, zero PT_TLS).
+ * When more than 64 concurrent threads are active in the boundary simultaneously,
+ * yukilinker_c_exception_boundary_active() conservatively returns true process-wide
+ * to remain lock-free and async-signal-safe. */
+YUKILINKER_C_API bool yukilinker_c_call_module(const void* function, uintptr_t a0, uintptr_t a1,
+                                               uintptr_t a2, uintptr_t a3, uintptr_t* result);
+YUKILINKER_C_API bool yukilinker_c_exception_boundary_active(void);
+YUKILINKER_C_API bool yukilinker_c_exception_caught(void);
+YUKILINKER_C_API void yukilinker_c_exception_prepare_fork(void);
+YUKILINKER_C_API void yukilinker_c_exception_after_fork_parent(void);
+YUKILINKER_C_API void yukilinker_c_exception_after_fork_child(pid_t parent_tid);
+
+/* Anonymous self-mapped Core runtime & loader handoff (YukiLinker::anonymous_core). */
+typedef int (*yukilinker_c_core_unmap_fn)(void*, size_t);
+
+typedef struct yukilinker_c_handoff_result {
+  bool complete;
+  bool tls_retained;
+  const char* reason;
+  uintptr_t slot;
+  uintptr_t target;
+} yukilinker_c_handoff_result;
+
+YUKILINKER_C_API bool yukilinker_c_core_private_tsd_used(void);
+YUKILINKER_C_API bool yukilinker_c_core_prepare_fork(void);
+YUKILINKER_C_API void yukilinker_c_core_after_fork_parent(void);
+YUKILINKER_C_API void yukilinker_c_core_after_fork_child(void);
+YUKILINKER_C_API int yukilinker_c_core_drain_current_thread_tsd(void);
+YUKILINKER_C_API int yukilinker_c_core_system_iterate_phdr(int (*callback)(struct dl_phdr_info*,
+                                                                           size_t, void*),
+                                                           void* data);
+YUKILINKER_C_API int yukilinker_c_core_linker_iterate_phdr(int (*callback)(struct dl_phdr_info*,
+                                                                           size_t, void*),
+                                                           void* data);
+YUKILINKER_C_API int yukilinker_c_core_system_unwind_iterate_phdr(
+    int (*callback)(struct dl_phdr_info*, size_t, void*), void* data);
+#if defined(__arm__)
+YUKILINKER_C_API uintptr_t yukilinker_c_core_system_unwind_find_exidx(uintptr_t pc, int* count);
+#endif
+YUKILINKER_C_API bool yukilinker_c_core_prepare_runtime_retirement(uintptr_t base, size_t span);
+YUKILINKER_C_API bool yukilinker_c_core_runtime_profile_ready(uintptr_t base, size_t span);
+YUKILINKER_C_API yukilinker_c_core_unmap_fn yukilinker_c_core_retirement_unmap(void);
+YUKILINKER_C_API int yukilinker_c_core_finish_runtime_retirement(void);
+YUKILINKER_C_API bool yukilinker_c_core_runtime_closed(void);
+YUKILINKER_C_API bool yukilinker_c_core_adopt_anonymous_image(uintptr_t base, size_t span,
+                                                              void* loader);
+
+YUKILINKER_C_API void yukilinker_c_handoff_verify(uintptr_t core, size_t size, uintptr_t loader,
+                                                  const uintptr_t* capabilities, size_t count,
+                                                  yukilinker_c_handoff_result* result);
+YUKILINKER_C_API void yukilinker_c_handoff_verify_loaded(uintptr_t core_reference, uintptr_t loader,
+                                                         const uintptr_t* capabilities,
+                                                         size_t count,
+                                                         yukilinker_c_handoff_result* result);
+YUKILINKER_C_API bool yukilinker_c_handoff_retirement_ready(void);
+YUKILINKER_C_API void* yukilinker_c_handoff_bootstrap_reference(const void* local_anchor,
+                                                                const char* entry,
+                                                                const char* soname);
+YUKILINKER_C_API bool yukilinker_c_handoff_adopt_anonymous_loader(uintptr_t base, size_t span,
+                                                                  void* loader);
+YUKILINKER_C_API bool yukilinker_c_handoff_anonymous_image_matches(uintptr_t base, size_t span);
+YUKILINKER_C_API bool yukilinker_c_handoff_release_dependencies(void);
+YUKILINKER_C_API bool yukilinker_c_handoff_owns_core_reference(void);
+YUKILINKER_C_API void* yukilinker_c_handoff_take_core_reference(void);
+YUKILINKER_C_API bool yukilinker_c_handoff_close_loader_reference(bool clean_bionic);
+YUKILINKER_C_API bool yukilinker_c_handoff_take_dependencies(void* const* deps, size_t count);
+YUKILINKER_C_API bool yukilinker_c_handoff_finish(bool ok);
+YUKILINKER_C_API bool yukilinker_c_handoff_adopt_bootstrap_handles(void* core, void* loader);
+
+#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__)
+YUKILINKER_C_API extern uintptr_t
+    yukilinker_ret_ctx[21]; /* NOLINT(bugprone-dynamic-static-initializers) */
+#else
+YUKILINKER_C_API extern uintptr_t
+    yukilinker_ret_ctx[26]; /* NOLINT(bugprone-dynamic-static-initializers) */
+#endif
+YUKILINKER_C_API void yukilinker_self_unmap_tail(void* base, size_t size,
+                                                 yukilinker_c_core_unmap_fn unmap);
+YUKILINKER_C_API void yukilinker_self_dlclose_tail(void* handle, int (*dlclose_fn)(void*));
+#endif
+
+/* Static archives built with -Wl,--exclude-libs,ALL demote archive symbols to hidden.
+ * Anonymous Cores expand this macro in a Core object file so bootstrap exports survive. */
+#define YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()                                       \
+  YUKILINKER_CORE_EXPORT bool zygisk_adopt_anonymous_image(uintptr_t base, size_t span,  \
+                                                           void* loader) {               \
+    return yukilinker_c_core_adopt_anonymous_image(base, span, loader);                  \
+  }                                                                                      \
+  YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_take_dependencies(void* const* deps,      \
+                                                                 size_t count) {         \
+    return yukilinker_c_handoff_take_dependencies(deps, count);                          \
+  }                                                                                      \
+  YUKILINKER_CORE_EXPORT bool zygisk_bootstrap_finish_handoff(bool ok) {                 \
+    return yukilinker_c_handoff_finish(ok);                                              \
+  }                                                                                      \
+  YUKILINKER_CORE_EXPORT bool zygisk_adopt_bootstrap_handles(void* core, void* loader) { \
+    return yukilinker_c_handoff_adopt_bootstrap_handles(core, loader);                   \
+  }
+
+#undef YUKILINKER_ALIGN8
 
 #ifdef __cplusplus
 }

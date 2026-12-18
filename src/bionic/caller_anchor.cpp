@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <limits.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "../../include/yukilinker.h"
+#include "../internal/elf_arch.hpp"
+#include "bionic_internal.hpp"
+#include "proc_maps.hpp"
+
+namespace yukilinker::bionic::detail {
+namespace {
+
+bool fail(yukilinker_c_bionic_failure& failure, uint32_t error, int system_error = 0) noexcept {
+  failure.error = error;
+  failure.system_error = system_error;
+  return false;
+}
+
+yukilinker_c_bionic_identity identity_of(const struct stat& st) noexcept {
+  return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino)};
+}
+
+struct CallerScan {
+  const ProcMaps& maps;
+  const yukilinker_c_bionic_object& expected;
+  uint64_t file_size = 0;
+  uintptr_t page = 0;
+  uintptr_t reference = 0;
+  yukilinker_c_bionic_caller_context& context;
+  yukilinker_c_bionic_failure& failure;
+  size_t candidates = 0;
+  bool valid = true;
+};
+
+int collect_libc(struct dl_phdr_info* info, size_t info_size, void* opaque) noexcept {
+  auto& scan = *static_cast<CallerScan*>(opaque);
+  if (info_size < offsetof(struct dl_phdr_info, dlpi_phnum) + sizeof(info->dlpi_phnum)) {
+    scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+    return 1;
+  }
+  if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') return 0;
+  struct stat st{};
+  if (stat(info->dlpi_name, &st) != 0) return 0;
+  if (!same_identity(identity_of(st), scan.expected.identity)) return 0;
+  const uintptr_t phdr = reinterpret_cast<uintptr_t>(info->dlpi_phdr);
+  if (info->dlpi_phnum == 0 || info->dlpi_phnum > 128 || phdr % alignof(ElfW(Phdr)) != 0 ||
+      !mapped_range(scan.maps, phdr, info->dlpi_phnum * sizeof(ElfW(Phdr)), PROT_READ,
+                    &scan.expected.identity)) {
+    scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+    return 1;
+  }
+
+  yukilinker_c_bionic_caller_context context{};
+  context.libc = scan.expected;
+  context.libc.bias = info->dlpi_addr;
+  uintptr_t lowest = UINTPTR_MAX;
+  bool headers = false;
+  bool contains_reference = false;
+  for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+    const auto& ph = info->dlpi_phdr[i];
+    if (ph.p_type != PT_LOAD) continue;
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    if (ph.p_filesz > ph.p_memsz || ph.p_offset > scan.file_size ||
+        ph.p_filesz > scan.file_size - ph.p_offset ||
+        !add_address(info->dlpi_addr, ph.p_vaddr, start) || !add_address(start, ph.p_memsz, end) ||
+        ph.p_offset % scan.page != ph.p_vaddr % scan.page) {
+      scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+      return 1;
+    }
+    if (ph.p_memsz == 0) continue;
+    const uintptr_t page_start = start & ~(scan.page - 1U);
+    lowest = std::min(page_start, lowest);
+    if ((ph.p_flags & PF_X) != 0 && scan.reference >= start && scan.reference - start < ph.p_filesz)
+      contains_reference = true;
+    if ((ph.p_flags & PF_R) == 0 || ph.p_filesz == 0) continue;
+    if ((ph.p_flags & PF_W) != 0) {
+      // Writable libc segments can be remapped anonymously (e.g. AArch64 MTE).
+      if (!mapped_range(scan.maps, start, ph.p_filesz, PROT_READ)) {
+        scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+        return 1;
+      }
+      continue;
+    }
+    const uint64_t offset = ph.p_offset;
+    if (!mapped_range(scan.maps, start, ph.p_filesz, PROT_READ, &scan.expected.identity, &offset)) {
+      scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+      return 1;
+    }
+    if (ph.p_offset == 0 && ph.p_filesz >= sizeof(ElfW(Ehdr))) {
+      if (start % alignof(ElfW(Ehdr)) != 0) {
+        scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+        return 1;
+      }
+      const auto& eh = *reinterpret_cast<const ElfW(Ehdr)*>(start);
+      uintptr_t expected_phdr = 0;
+      headers = memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0 &&
+                eh.e_ident[EI_CLASS] == (sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32) &&
+                eh.e_ident[EI_DATA] == ELFDATA2LSB && eh.e_ident[EI_VERSION] == EV_CURRENT &&
+                eh.e_version == EV_CURRENT && eh.e_type == ET_DYN &&
+                eh.e_machine == yukilinker::internal::arch::kMachine &&
+                eh.e_ehsize == sizeof(ElfW(Ehdr)) && eh.e_phentsize == sizeof(ElfW(Phdr)) &&
+                eh.e_phnum == info->dlpi_phnum && add_address(start, eh.e_phoff, expected_phdr) &&
+                expected_phdr == phdr && eh.e_phoff <= ph.p_filesz &&
+                info->dlpi_phnum * sizeof(ElfW(Phdr)) <= ph.p_filesz - eh.e_phoff;
+      if (!headers) {
+        scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+        return 1;
+      }
+    }
+    if (context.anchor == 0 || start < context.anchor) {
+      context.anchor = start;
+      context.segment_end = end;
+      context.file_offset = offset;
+    }
+  }
+  if (!contains_reference) return 0;
+  if (!headers || lowest == UINTPTR_MAX || context.anchor == 0) {
+    scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE);
+    return 1;
+  }
+  if (lowest != scan.expected.base) {
+    scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+    return 1;
+  }
+  if (++scan.candidates != 1) {
+    scan.valid = fail(scan.failure, YUKILINKER_C_BIONIC_ANCHOR_AMBIGUOUS);
+    return 1;
+  }
+  context.libc.base = lowest;
+  scan.context.libc = context.libc;
+  scan.context.anchor = context.anchor;
+  scan.context.segment_end = context.segment_end;
+  scan.context.file_offset = context.file_offset;
+  return 0;
+}
+
+YUKILINKER_NO_CFI_ICALL int call_api_addr(int (*fn)(const void*, Dl_info*), const void* addr,
+                                          Dl_info* info) noexcept {
+  return fn(addr, info);
+}
+
+YUKILINKER_NO_CFI_ICALL int call_api_iterate(int (*fn)(int (*)(struct dl_phdr_info*, size_t, void*),
+                                                       void*),
+                                             int (*cb)(struct dl_phdr_info*, size_t, void*),
+                                             void* data) noexcept {
+  return fn(cb, data);
+}
+
+YUKILINKER_NO_CFI_ICALL void* call_api_open(
+    void* (*fn)(const char*, int, const android_dlextinfo*, const void*), const char* path,
+    int flags, const android_dlextinfo* info, const void* caller) noexcept {
+  return fn(path, flags, info, caller);
+}
+
+YUKILINKER_NO_CFI_ICALL void* call_api_lookup(void* (*fn)(void*, const char*, const void*),
+                                              void* handle, const char* name,
+                                              const void* caller) noexcept {
+  return fn(handle, name, caller);
+}
+
+bool find_caller(const yukilinker_c_bionic_loader_api& api, const ProcMaps& maps,
+                 const void* libc_symbol, yukilinker_c_bionic_caller_context& context,
+                 yukilinker_c_bionic_failure& failure) noexcept {
+  failure.stage = YUKILINKER_C_BIONIC_STAGE_ANCHOR;
+  context = {};
+  context.api = api;
+  if (api.iterate == nullptr || api.address_info == nullptr || libc_symbol == nullptr)
+    return fail(failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE);
+  Dl_info provider{};
+  if (call_api_addr(api.address_info, libc_symbol, &provider) == 0 ||
+      provider.dli_fname == nullptr || provider.dli_fbase == nullptr)
+    return fail(failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE);
+
+  const size_t path_len = strnlen(provider.dli_fname, PATH_MAX);
+  if (path_len == 0 || path_len == PATH_MAX || provider.dli_fname[0] != '/')
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+  struct stat st{};
+  if (stat(provider.dli_fname, &st) != 0)
+    return fail(failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE, errno);
+  if (!S_ISREG(st.st_mode) || st.st_size <= 0)
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+
+  const char* slash = strrchr(provider.dli_fname, '/');
+  const char* basename = slash != nullptr ? slash + 1 : provider.dli_fname;
+  if (strcmp(basename, "libc.so") != 0) return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+
+  yukilinker_c_bionic_object expected{};
+  expected.identity = identity_of(st);
+  expected.bias = 0;
+  expected.base = reinterpret_cast<uintptr_t>(provider.dli_fbase);
+  if (path_len >= sizeof(expected.path))
+    return fail(failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE, ENOMEM);
+  memcpy(expected.path, provider.dli_fname, path_len);
+  expected.path[path_len] = '\0';
+
+  context.reference = code_address(reinterpret_cast<uintptr_t>(libc_symbol));
+  bool found_reference = false;
+  for (const auto& map : maps) {
+    if (context.reference < map.start || context.reference >= map.end) continue;
+    const uint64_t relative = context.reference - map.start;
+    if (!identity_matches(expected.identity, map) || (map.perms & PROT_EXEC) == 0 ||
+        relative > UINT64_MAX - map.offset)
+      return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+    context.reference_offset = map.offset + relative;
+    found_reference = true;
+    break;
+  }
+  if (!found_reference) return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+
+  const long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0 || (page & (page - 1)) != 0) return fail(failure, YUKILINKER_C_BIONIC_INVALID_ELF);
+
+  CallerScan scan{maps,
+                  expected,
+                  static_cast<uint64_t>(st.st_size),
+                  static_cast<uintptr_t>(page),
+                  context.reference,
+                  context,
+                  failure};
+  const int result = call_api_iterate(api.iterate, collect_libc, &scan);
+  if (!scan.valid) return false;
+  if (result != 0 || scan.candidates != 1)
+    return fail(failure, YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE);
+
+  Dl_info found{};
+  if (call_api_addr(api.address_info, reinterpret_cast<const void*>(context.anchor), &found) == 0 ||
+      reinterpret_cast<uintptr_t>(found.dli_fbase) != context.libc.base ||
+      found.dli_fname == nullptr)
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+  if (stat(found.dli_fname, &st) != 0)
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH, errno);
+  if (!same_identity(identity_of(st), expected.identity))
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+
+  failure.error = YUKILINKER_C_BIONIC_NONE;
+  return true;
+}
+
+bool validate_context(const yukilinker_c_bionic_caller_context& context, const ProcMaps& maps,
+                      yukilinker_c_bionic_failure& failure) noexcept {
+  failure.stage = YUKILINKER_C_BIONIC_STAGE_REVALIDATE;
+  if (maps.empty()) return fail(failure, YUKILINKER_C_BIONIC_MAPS_UNAVAILABLE);
+  const uintptr_t entries[5] = {reinterpret_cast<uintptr_t>(context.api.open),
+                                reinterpret_cast<uintptr_t>(context.api.iterate),
+                                reinterpret_cast<uintptr_t>(context.api.address_info),
+                                reinterpret_cast<uintptr_t>(context.api.lookup),
+                                reinterpret_cast<uintptr_t>(context.api.lookup_version)};
+  for (size_t i = 0; i < 5; ++i) {
+    const uintptr_t entry = entries[i];
+    if (!mapped_range(maps, code_address(entry), instruction_size(entry), PROT_EXEC,
+                      &context.api.linker.identity, &context.api.file_offsets[i]))
+      return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+  }
+  if (context.anchor == 0 || context.anchor >= context.segment_end ||
+      !mapped_range(maps, context.reference, 1, PROT_EXEC, &context.libc.identity,
+                    &context.reference_offset) ||
+      !mapped_range(maps, context.anchor, 1, PROT_READ, &context.libc.identity,
+                    &context.file_offset))
+    return fail(failure, YUKILINKER_C_BIONIC_IDENTITY_MISMATCH);
+  failure.error = YUKILINKER_C_BIONIC_NONE;
+  return true;
+}
+
+void copy_error_text(const char* source, char (&dest)[256]) noexcept {
+  const char* text = source != nullptr ? source : "no linker error";
+  const size_t len = strnlen(text, sizeof(dest) - 1);
+  memcpy(dest, text, len);
+  dest[len] = '\0';
+}
+
+}  // namespace
+}  // namespace yukilinker::bionic::detail
+
+extern "C" bool yukilinker_c_bionic_prepare_caller(yukilinker_c_bionic_caller_context* context,
+                                                   yukilinker_c_bionic_failure* failure) {
+  yukilinker_c_bionic_failure local_failure{};
+  if (context == nullptr) {
+    if (failure != nullptr) {
+      *failure = {YUKILINKER_C_BIONIC_STAGE_LINKER, YUKILINKER_C_BIONIC_INVALID_ELF, EINVAL};
+    }
+    return false;
+  }
+  yukilinker_c_bionic_failure& out_failure = failure != nullptr ? *failure : local_failure;
+  *context = {};
+  out_failure = {YUKILINKER_C_BIONIC_STAGE_LINKER, YUKILINKER_C_BIONIC_NONE, 0};
+
+  yukilinker::bionic::detail::ProcMaps maps;
+  int maps_errno = 0;
+  if (!yukilinker::bionic::detail::scan_proc_maps(maps, &maps_errno) || maps.empty()) {
+    out_failure.error = YUKILINKER_C_BIONIC_MAPS_UNAVAILABLE;
+    out_failure.system_error = maps_errno;
+    return false;
+  }
+
+  yukilinker_c_bionic_loader_api api{};
+  if (!yukilinker::bionic::detail::resolve_loader(maps, api, out_failure)) return false;
+  if (!yukilinker::bionic::detail::find_caller(api, maps, reinterpret_cast<const void*>(getpid),
+                                               *context, out_failure)) {
+    if (out_failure.error != YUKILINKER_C_BIONIC_IDENTITY_MISMATCH || api.lookup == nullptr)
+      return false;
+    const void* next_getpid = yukilinker::bionic::detail::call_api_lookup(
+        api.lookup, RTLD_NEXT, "getpid", reinterpret_cast<const void*>(getpid));
+    if (next_getpid == nullptr || next_getpid == reinterpret_cast<const void*>(getpid) ||
+        !yukilinker::bionic::detail::find_caller(api, maps, next_getpid, *context, out_failure)) {
+      return false;
+    }
+  }
+
+  maps_errno = 0;
+  if (!yukilinker::bionic::detail::scan_proc_maps(maps, &maps_errno)) {
+    out_failure.stage = YUKILINKER_C_BIONIC_STAGE_REVALIDATE;
+    out_failure.error = YUKILINKER_C_BIONIC_MAPS_UNAVAILABLE;
+    out_failure.system_error = maps_errno;
+    return false;
+  }
+  return yukilinker::bionic::detail::validate_context(*context, maps, out_failure);
+}
+
+extern "C" void yukilinker_c_bionic_load(const char* path, int flags, const android_dlextinfo* ext,
+                                         yukilinker_c_bionic_load_result* result) {
+  if (result == nullptr) return;
+  *result = {};
+  if (!yukilinker_c_bionic_prepare_caller(&result->context, &result->failure)) return;
+  result->failure.stage = YUKILINKER_C_BIONIC_STAGE_LOAD;
+  dlerror();
+  errno = 0;
+  android_dlextinfo empty_ext{};
+  const android_dlextinfo* info = ext != nullptr ? ext : &empty_ext;
+  result->handle = yukilinker::bionic::detail::call_api_open(
+      result->context.api.open, path, flags, info,
+      reinterpret_cast<const void*>(result->context.anchor));
+  if (result->handle == nullptr) {
+    const int saved_errno = errno;
+    yukilinker::bionic::detail::copy_error_text(dlerror(), result->loader_error);
+    result->failure.error = YUKILINKER_C_BIONIC_LOADER_FAILURE;
+    result->failure.system_error = saved_errno;
+  }
+}
+
+extern "C" const char* yukilinker_c_bionic_stage_name(uint32_t stage) {
+  switch (stage) {
+    case YUKILINKER_C_BIONIC_STAGE_LINKER:
+      return "linker";
+    case YUKILINKER_C_BIONIC_STAGE_ANCHOR:
+      return "anchor";
+    case YUKILINKER_C_BIONIC_STAGE_REVALIDATE:
+      return "revalidate";
+    case YUKILINKER_C_BIONIC_STAGE_LOAD:
+      return "load";
+    default:
+      return "unknown";
+  }
+}
+
+extern "C" const char* yukilinker_c_bionic_error_name(uint32_t error) {
+  switch (error) {
+    case YUKILINKER_C_BIONIC_NONE:
+      return "none";
+    case YUKILINKER_C_BIONIC_MAPS_UNAVAILABLE:
+      return "maps-unavailable";
+    case YUKILINKER_C_BIONIC_INVALID_ELF:
+      return "invalid-elf";
+    case YUKILINKER_C_BIONIC_IDENTITY_MISMATCH:
+      return "identity-mismatch";
+    case YUKILINKER_C_BIONIC_SYMBOL_UNAVAILABLE:
+      return "symbol-unavailable";
+    case YUKILINKER_C_BIONIC_SYMBOL_AMBIGUOUS:
+      return "symbol-ambiguous";
+    case YUKILINKER_C_BIONIC_ANCHOR_UNAVAILABLE:
+      return "anchor-unavailable";
+    case YUKILINKER_C_BIONIC_ANCHOR_AMBIGUOUS:
+      return "anchor-ambiguous";
+    case YUKILINKER_C_BIONIC_LOADER_FAILURE:
+      return "loader-failure";
+    default:
+      return "unknown";
+  }
+}

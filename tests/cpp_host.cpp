@@ -22,6 +22,10 @@
 #include <yukilinker.h>
 // clang-format on
 
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()
+#endif
+
 #include <utility>
 
 #include "../src/internal/operation_guards.hpp"
@@ -697,7 +701,11 @@ void check_linker_at_fork(yukilinker::Runtime& runtime, const char* directory) {
     assert(pthread_create(
                &peer, nullptr,
                [](void* opaque) -> void* {
+#if defined(YUKILINKER_TEST_ANONYMOUS_CORE)
+                 assert(yukilinker_c_core_system_iterate_phdr(
+#else
                  assert(dl_iterate_phdr(
+#endif
                             [](dl_phdr_info*, size_t, void* opaque) {
                               auto& gate = *static_cast<pthread_barrier_t*>(opaque);
                               meet(gate);  // This thread owns Bionic's linker mutex.
@@ -745,6 +753,11 @@ void check_once_owner(yukilinker::Runtime& runtime, const char* directory) {
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   pthread_once_t abandoned = PTHREAD_ONCE_INIT;
   run_on_worker([&] { once.value(&abandoned, [] { pthread_exit(nullptr); }); });
+  assert(!yukilinker::exceptions::boundary_active());
+  const auto ex_prepare_fork = &yukilinker::exceptions::prepare_fork;
+  const auto ex_after_fork_parent = &yukilinker::exceptions::after_fork_parent;
+  (void)ex_prepare_fork;
+  (void)ex_after_fork_parent;
   assert(once.value(&abandoned, [] { ++calls; }) == 0 && calls == 2);
   auto nested = module.value.symbol<int (*)(bool)>("emutls_nested_once");
   assert(nested);
@@ -2521,8 +2534,10 @@ extern "C" int __real_pthread_setspecific(pthread_key_t, const void*);
 extern "C" int __wrap_pthread_setspecific(pthread_key_t key, const void* value) {
 #if !defined(YUKILINKER_TEST_CFI)
 #if defined(__riscv) && __riscv_xlen == 64
+#if !defined(YUKILINKER_TEST_ANONYMOUS_CORE)
   if (redirect_spill_probe && key == last_created_spill_key && value)
     return __real_pthread_setspecific(key, &redirect_spill_probe);
+#endif
   if (exit_spill_wait && key == yukilinker::internal::g_operation_depth_key &&
       (reinterpret_cast<uintptr_t>(value) >> yukilinker::internal::kLockWaitShift)) {
     const int status = __real_pthread_setspecific(key, value);
@@ -2803,6 +2818,15 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
     assert(!xt_final.handle_valid());
   }
   check_deleted_key_shutdown(runtime, directory);
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_BIONIC_UTILITIES) == 1);
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_EXCEPTION_BOUNDARY) == 1);
+  assert(yukilinker_c_has_feature(YUKILINKER_C_FEATURE_ANONYMOUS_CORE) == 1);
+  yukilinker::bionic::CallerContext caller_ctx{};
+  yukilinker::bionic::Failure caller_fail{};
+  (void)yukilinker::bionic::prepare_caller(caller_ctx, caller_fail);
+  assert(yukilinker::bionic::stage_name(caller_fail.stage) != nullptr);
+  assert(yukilinker::bionic::error_name(caller_fail.error) != nullptr);
+  assert(!yukilinker::exceptions::boundary_active());
   assert(runtime.destroy() && !runtime);
   puts("PASS C++ ownership, cleanup retry and lifecycle");
   return 0;

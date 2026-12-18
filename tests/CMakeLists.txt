@@ -302,6 +302,9 @@ target_compile_options(bootstrap_host PRIVATE -UNDEBUG)
 target_link_options(bootstrap_host PRIVATE -Wl,--export-dynamic
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 if(TARGET YukiLinker::bootstrap AND NOT YUKILINKER_CFI)
+  if(YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE)
+    target_compile_definitions(bootstrap_host PRIVATE YUKILINKER_TEST_LEGACY_BRIDGE=1)
+  endif()
   # Extra version records exercise metadata unmap failure on both pointer widths.
   set(core_versions "CORE { global: zygisk_*; local: *; };\n")
   foreach(index RANGE 1 256)

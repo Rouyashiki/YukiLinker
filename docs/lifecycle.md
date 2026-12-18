@@ -124,3 +124,19 @@ the current process may consume the record. Native admission remains closed
 through rollback publication and until the returned loader reference is released;
 retry starts with a fresh loader binding. Clear all loader-owned pointers to the
 record before the finalizer can unload the loader.
+
+## Anonymous Core runtime (`YukiLinker::anonymous_core`)
+
+Cores that drop Bionic `solist` registration via `YukiLinker::anonymous_core`
+expand `YUKILINKER_DEFINE_ANONYMOUS_CORE_EXPORTS()` in one Core object file to
+keep `zygisk_adopt_anonymous_image`, `zygisk_bootstrap_take_dependencies`,
+`zygisk_bootstrap_finish_handoff`, and `zygisk_adopt_bootstrap_handles` visible
+under `-Wl,--exclude-libs,ALL`, verify handoff relocations via
+`yukilinker_c_handoff_verify*`, retire TSD keys and ELF destructors via
+`yukilinker_c_core_prepare_runtime_retirement` /
+`yukilinker_c_core_finish_runtime_retirement` (coordinating fork admission
+via `yukilinker_c_core_prepare_fork` / `after_fork_parent` / `after_fork_child`,
+which also bracket the exception boundary overflow table), and exit cleanly
+through `yukilinker_self_unmap_tail` / `yukilinker_self_dlclose_tail`.
+In source integration, call `yukilinker_add_anonymous_core_sources()` only
+after `yukilinker_add_runtime_sources()` on the same target.

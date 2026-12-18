@@ -6,6 +6,11 @@
 
 #include "../internal/runtime_model.hpp"
 
+extern "C" __attribute__((weak)) int yukilinker_c_core_system_unwind_iterate_phdr(
+    int (*callback)(struct dl_phdr_info*, size_t, void*), void* data);
+extern "C" __attribute__((weak)) int yukilinker_c_core_system_iterate_phdr(
+    int (*callback)(struct dl_phdr_info*, size_t, void*), void* data);
+
 namespace yukilinker::internal {
 
 namespace {
@@ -32,6 +37,10 @@ int default_dladdr(void*, const void* address, Dl_info* info) { return ::dladdr(
 char* default_dlerror(void*) { return ::dlerror(); }
 
 int default_iterate_phdr(void*, int (*callback)(struct dl_phdr_info*, size_t, void*), void* data) {
+  if (yukilinker_c_core_system_unwind_iterate_phdr != nullptr)
+    return yukilinker_c_core_system_unwind_iterate_phdr(callback, data);
+  if (yukilinker_c_core_system_iterate_phdr != nullptr)
+    return yukilinker_c_core_system_iterate_phdr(callback, data);
   return ::dl_iterate_phdr(callback, data);
 }
 

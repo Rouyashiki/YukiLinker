@@ -52,7 +52,7 @@ endif()
 set(YUKILINKER_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR}/${CMAKE_ANDROID_ARCH_ABI})
 set(YUKILINKER_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/YukiLinker)
 install(FILES include/yukilinker.h include/yukilinker.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS yukilinker_headers yukilinker_runtime
+install(TARGETS yukilinker_headers yukilinker_runtime yukilinker_anonymous_core
   EXPORT YukiLinkerTargets
   ARCHIVE DESTINATION ${YUKILINKER_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${YUKILINKER_INSTALL_LIBDIR})

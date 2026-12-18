@@ -364,8 +364,11 @@ linker and library hashes when reproducing results. Device policy, Java VM
 lifecycle and application integration require verification in the consuming
 application's environment.
 
-An anonymously mapped Core invoking SYSTEM modules can use the registered
-bootstrap's `yuki_bootstrap_call_module_v1` boundary. This optional symbol accepts
+When built with `YUKILINKER_BOOTSTRAP_LEGACY_BRIDGE=ON` (default `OFF`), an
+anonymously mapped Core invoking SYSTEM modules can also use the bootstrap's
+legacy `yuki_bootstrap_call_module_v1` boundary; modern Core integrations invoke
+`yukilinker_c_call_module` directly inside Core (`YukiLinker::runtime`) with no
+bootstrap dependency retention. This optional symbol accepts
 a function address, four native-word arguments and an output word; it returns
 true after normal completion and leaves the output unchanged on a caught
 exception. The host must retain a bootstrap reference while the boundary is in
