@@ -59,6 +59,30 @@ bool LinkerSyms::init_runtime(const ProcMaps& maps, yukilinker_c_bionic_failure&
   return find_linker_base() && map_and_parse();
 }
 
+namespace {
+
+[[nodiscard]] bool is_allowed_lto_suffix(const char* suffix) noexcept {
+  if (suffix == nullptr) return false;
+  while (*suffix != '\0') {
+    if (strncmp(suffix, ".__uniq.", 8) == 0) {
+      suffix += 8;
+    } else if (strncmp(suffix, ".llvm.", 6) == 0) {
+      suffix += 6;
+    } else {
+      return false;
+    }
+    if (*suffix == '\0' || *suffix == '.') return false;
+    while ((*suffix >= '0' && *suffix <= '9') || (*suffix >= 'a' && *suffix <= 'f') ||
+           (*suffix >= 'A' && *suffix <= 'F')) {
+      ++suffix;
+    }
+    if (*suffix != '\0' && *suffix != '.') return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 uintptr_t LinkerSyms::find(const char* prefix) const noexcept {
   if (prefix == nullptr || symtab_ == nullptr || strtab_ == nullptr) return 0;
   const size_t plen = strlen(prefix);
@@ -68,9 +92,10 @@ uintptr_t LinkerSyms::find(const char* prefix) const noexcept {
         s.st_shndx >= SHN_LORESERVE)
       continue;
     const char* name = strtab_ + s.st_name;
-    if (memchr(name, '\0', strtab_sz_ - s.st_name) == nullptr || strncmp(name, prefix, plen) != 0 ||
-        (name[plen] != '\0' && name[plen] != '.'))
+    if (memchr(name, '\0', strtab_sz_ - s.st_name) == nullptr || strncmp(name, prefix, plen) != 0)
       continue;
+    const char* suffix = name + plen;
+    if (!is_allowed_lto_suffix(suffix)) continue;
     const uintptr_t address = elf_runtime_address(static_cast<ElfW(Addr)>(load_bias_), s.st_value);
     const uintptr_t mapped_address = code_address(address);
     if (runtime_contains(mapped_address)) return address;

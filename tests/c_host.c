@@ -2,6 +2,7 @@
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -11,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -516,6 +519,19 @@ static void mock_exit_finalize(void* dso) {
 
 static void mock_exit_release(void* ptr) { (void)ptr; }
 
+#if !defined(YUKILINKER_TEST_CFI)
+static int nested_init_probe_runs = 0;
+
+static void nested_bionic_init_probe(void) {
+  /* Runs inside Bionic do_dlopen -> call_constructors while ProtectedDataGuard is active. */
+  assert(yukilinker_c_bionic_prepare_linker());
+  yukilinker_c_bionic_soinfo_layout layout = {0};
+  assert(yukilinker_c_bionic_probe_soinfo_layout(&layout) && layout.valid);
+  assert(yukilinker_c_bionic_drop_module_from_solist("liblinker_module.so", true, true) >= 1);
+  ++nested_init_probe_runs;
+}
+#endif
+
 static uintptr_t boundary_probe_callback(uintptr_t arg0, uintptr_t arg1, uintptr_t arg2,
                                          uintptr_t arg3) {
   (void)arg1;
@@ -584,6 +600,59 @@ static void check_bionic_and_boundary(const char* directory) {
   assert(yukilinker_c_bionic_name_anonymous_exec(NULL) == 0);
   assert(yukilinker_c_bionic_hide_from_solist("") == 0);
   assert(yukilinker_c_bionic_drop_module_from_solist("", true, true) == 0);
+  assert(yukilinker_c_bionic_prepare_linker());
+  {
+    yukilinker_c_bionic_soinfo_layout layout = {0};
+    assert(yukilinker_c_bionic_probe_soinfo_layout(&layout) && layout.valid);
+    assert(layout.size_offset > 0 && layout.next_offset > 0 && layout.ctor_offset > 0);
+    const uintptr_t somain_addr = (uintptr_t)getauxval(AT_PHDR);
+    const uintptr_t linker_addr = (uintptr_t)getauxval(AT_BASE);
+    if (somain_addr != 0) {
+      assert(yukilinker_c_bionic_drop_lib_containing(somain_addr, true) == 0);
+      assert(yukilinker_c_bionic_release_lib_containing(somain_addr) == 0);
+    }
+    if (linker_addr != 0) {
+      assert(yukilinker_c_bionic_drop_lib_containing(linker_addr, true) == 0);
+      assert(yukilinker_c_bionic_release_lib_containing(linker_addr) == 0);
+    }
+  }
+#if !defined(YUKILINKER_TEST_CFI)
+  {
+    char mod_path[4096];
+    snprintf(mod_path, sizeof(mod_path), "%s/liblinker_module.so", directory);
+    void (*cb_fn)(void) = nested_bionic_init_probe;
+    uintptr_t cb_addr = 0;
+    memcpy(&cb_addr, &cb_fn, sizeof(cb_addr));
+    char cb_buf[32];
+    snprintf(cb_buf, sizeof(cb_buf), "%llx", (unsigned long long)cb_addr);
+    nested_init_probe_runs = 0;
+    assert(setenv("YUKILINKER_TEST_INIT_CALLBACK", cb_buf, 1) == 0);
+    void* mod = dlopen(mod_path, RTLD_NOW | RTLD_LOCAL);
+    assert(unsetenv("YUKILINKER_TEST_INIT_CALLBACK") == 0);
+    assert(mod != NULL && nested_init_probe_runs == 1);
+    assert(yukilinker_c_bionic_drop_module_from_solist("liblinker_module.so", true, true) >= 1);
+    void* sym = dlsym(mod, "module_answer");
+    assert(sym != NULL);
+    assert(yukilinker_c_bionic_close_and_clean(mod, (uintptr_t)sym, true));
+
+    pid_t hide_child = fork();
+    assert(hide_child >= 0);
+    if (hide_child == 0) {
+      void* child_mod = dlopen(mod_path, RTLD_NOW | RTLD_LOCAL);
+      if (child_mod == NULL) _exit(81);
+      if (yukilinker_c_bionic_hide_from_solist("liblinker_module.so") != 1) _exit(82);
+      if (yukilinker_c_bionic_hide_from_solist("liblinker_module.so") != 0) _exit(83);
+      char peer_path[4096];
+      snprintf(peer_path, sizeof(peer_path), "%s/libpremap_track.so", directory);
+      void* peer_mod = dlopen(peer_path, RTLD_NOW | RTLD_LOCAL);
+      if (peer_mod == NULL) _exit(84);
+      _exit(0);
+    }
+    int hide_st = 0;
+    assert(waitpid(hide_child, &hide_st, 0) == hide_child && WIFEXITED(hide_st) &&
+           WEXITSTATUS(hide_st) == 0);
+  }
+#endif
   yukilinker_c_bionic_reclaim_cfi_shadow(0, 4096U);
   yukilinker_c_bionic_sync_cfi_shadow(0x1000U, 0x1000U, 4096U);
 
@@ -672,6 +741,50 @@ static void check_bionic_and_boundary(const char* directory) {
     if (exec_pages != MAP_FAILED) {
       (void)yukilinker_c_bionic_name_anonymous_exec("yl_test_exec");
       assert(munmap(exec_pages, 8192U) == 0);
+    }
+    /* Verify Android 18 [anon:16k:<path> (deleted)] VMA anonymization via spoof_fd_maps. */
+    char c16_path[] = "/data/local/tmp/yl16_XXXXXX";
+    int c16_fd = mkstemp(c16_path);
+    if (c16_fd >= 0) {
+      unlink(c16_path);
+      long pg_raw = sysconf(_SC_PAGESIZE);
+      size_t pg = pg_raw > 0 ? (size_t)pg_raw : 4096U;
+      void* cp = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      assert(cp != MAP_FAILED);
+      memcpy(cp, "YZ16", 4);
+      char anon_name[80];
+      int nlen = snprintf(anon_name, sizeof(anon_name), "16k:%s (deleted)", c16_path);
+      assert(nlen > 0 && (size_t)nlen < sizeof(anon_name));
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+      if (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, cp, pg, anon_name) == 0) {
+        assert(yukilinker_c_bionic_spoof_fd_maps(c16_fd, true) >= 1);
+        FILE* maps = fopen("/proc/self/maps", "re");
+        assert(maps != NULL);
+        char* line = NULL;
+        size_t cap = 0;
+        char needle[32];
+        snprintf(needle, sizeof(needle), "%llx-", (unsigned long long)(uintptr_t)cp);
+        int matched = 0;
+        while (getline(&line, &cap, maps) >= 0) {
+          if (strncmp(line, needle, strlen(needle)) == 0) {
+            assert(strstr(line, "[anon:16k:") == NULL);
+            assert(strstr(line, "rw-p") != NULL);
+            matched = 1;
+            break;
+          }
+        }
+        free(line);
+        fclose(maps);
+        assert(matched == 1);
+        assert(memcmp(cp, "YZ16", 4) == 0);
+      }
+      assert(munmap(cp, pg) == 0);
+      close(c16_fd);
     }
   }
   assert(!yukilinker_c_exception_boundary_active());

@@ -1647,6 +1647,41 @@ void check_default_dl_lookup(yukilinker::Runtime& runtime, const char* directory
   const auto getter = caller.value.symbol<GetLookup>("module_get_dlsym");
   assert(getter && reinterpret_cast<void*>(getter.value()) == dlsym(libdl, "dlsym"));
   assert(caller.value.close().private_mapping_unmapped() && dlclose(libdl) == 0);
+  {
+    // ZAPTS / symlink alias host import: when a loaded bundle DSO is also opened under a symlink
+    // alias whose filename differs from both dlpi_name and DT_SONAME, host imports by both full
+    // symlink path and bare alias filename must resolve to the bundle's verified symbol.
+    char bundle_path[4096], alias_path[4096];
+    snprintf(bundle_path, sizeof(bundle_path), "%s/liblinker_module.so", directory);
+    snprintf(alias_path, sizeof(alias_path), "%s/libzapts_alias.so", directory);
+    (void)unlink(alias_path);
+    assert(symlink(bundle_path, alias_path) == 0);
+    void* bundle_handle = dlopen(bundle_path, RTLD_NOW | RTLD_LOCAL);
+    void* alias_handle = dlopen(alias_path, RTLD_NOW | RTLD_LOCAL);
+    assert(bundle_handle && alias_handle);
+    for (const char* import_lib : {static_cast<const char*>(alias_path), "libzapts_alias.so"}) {
+      auto alias_scope = runtime.namespace_create();
+      assert(alias_scope);
+      const yukilinker_c_host_import alias_import{sizeof(yukilinker_c_host_import), 0, import_lib,
+                                                  "module_answer"};
+      assert(alias_scope.import(alias_import) == yukilinker::Code::Ok);
+      assert(alias_scope.link(
+                 nullptr, YUKILINKER_C_NAMESPACE_LINK_SYSTEM | YUKILINKER_C_NAMESPACE_LINK_ALL) ==
+             yukilinker::Code::Ok);
+      yukilinker::OpenOptions alias_opts;
+      alias_opts.native.namespace_scope = alias_scope.native_handle();
+      auto alias_caller = runtime.open_path(path, alias_opts);
+      assert(alias_caller);
+      const auto alias_getter = alias_caller.value.symbol<GetLookup>("module_get_dlsym");
+      assert(alias_getter);
+      void* resolved = alias_getter.value()(RTLD_DEFAULT, "module_answer");
+      assert(resolved && reinterpret_cast<int (*)()>(resolved)() == 42);
+      assert(alias_caller.value.close().private_mapping_unmapped());
+      assert(alias_scope.destroy() == yukilinker::Code::Ok);
+    }
+    assert(dlclose(alias_handle) == 0 && dlclose(bundle_handle) == 0);
+    assert(unlink(alias_path) == 0);
+  }
   puts("PASS private RTLD_DEFAULT libdl lookups");
 }
 

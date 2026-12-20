@@ -218,8 +218,16 @@ __attribute__((visibility("default"))) int premap_ifunc_entry(void)
     __attribute__((ifunc("premap_resolver")));
 __attribute__((visibility("default"))) premap_fn premap_ifunc_slot = premap_ifunc_entry;
 #else
+#include <string.h>
 static int value;
 __attribute__((constructor)) static void initialize(void) {
+  const char* init_cb = getenv("YUKILINKER_TEST_INIT_CALLBACK");
+  if (init_cb && init_cb[0] != '\0') {
+    void (*cb)(void) = NULL;
+    uintptr_t raw = (uintptr_t)strtoull(init_cb, NULL, 16);
+    memcpy(&cb, &raw, sizeof(cb));
+    if (cb) cb();
+  }
   const char* address = getenv("YUKILINKER_TEST_WAIT_BARRIER");
   if (address) {
     pthread_barrier_t* barrier = (pthread_barrier_t*)(uintptr_t)strtoull(address, NULL, 16);

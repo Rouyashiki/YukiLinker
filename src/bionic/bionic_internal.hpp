@@ -4,6 +4,7 @@
 #pragma once
 
 #include <link.h>
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
 

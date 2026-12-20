@@ -173,10 +173,133 @@ const char* string_of(const HostTables& tables, size_t offset) {
   return offset < tables.string_terminated ? tables.strings + offset : nullptr;
 }
 
+bool same_file_identity(const struct stat& left, const struct stat& right) {
+  return S_ISREG(left.st_mode) && S_ISREG(right.st_mode) && left.st_ino != 0 &&
+         left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+struct AliasDirCacheEntry {
+  char dir[256]{};
+  size_t dir_len = 0;
+  uint64_t hash = 0;
+  bool valid = false;
+  bool has_sibling = false;
+  struct stat sibling_stat{};
+};
+
+struct AliasContext {
+  bool has_slash = false;
+  struct stat prestats[5]{};
+  size_t prestat_count = 0;
+  AliasDirCacheEntry dir_cache[16]{};
+  size_t dir_cache_count = 0;
+
+  void add_prestat(const struct stat& st) {
+    if (prestat_count < 5) prestats[prestat_count++] = st;
+  }
+};
+
+uint64_t hash_bytes(const char* data, size_t len) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint8_t>(data[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+bool stat_sibling_cached(const char* path, size_t dir_len, const char* wanted, AliasContext* ctx,
+                         struct stat* out) {
+  const uint64_t h = hash_bytes(path, dir_len);
+  const bool cacheable = dir_len <= sizeof(AliasDirCacheEntry::dir);
+  if (cacheable) {
+    for (size_t i = 0; i < ctx->dir_cache_count; ++i) {
+      const auto& entry = ctx->dir_cache[i];
+      if (entry.valid && entry.hash == h && entry.dir_len == dir_len &&
+          memcmp(entry.dir, path, dir_len) == 0) {
+        if (!entry.has_sibling) return false;
+        *out = entry.sibling_stat;
+        return true;
+      }
+    }
+  }
+  const size_t wanted_len = strlen(wanted);
+  char sibling[PATH_MAX];
+  if (wanted_len == 0 || dir_len + 1 + wanted_len >= sizeof(sibling)) return false;
+  memcpy(sibling, path, dir_len + 1);
+  memcpy(sibling + dir_len + 1, wanted, wanted_len + 1);
+  struct stat sibling_stat{};
+  const bool found = stat(sibling, &sibling_stat) == 0 && S_ISREG(sibling_stat.st_mode);
+  if (cacheable && ctx->dir_cache_count < 16) {
+    auto& slot = ctx->dir_cache[ctx->dir_cache_count++];
+    memcpy(slot.dir, path, dir_len);
+    slot.dir_len = dir_len;
+    slot.hash = h;
+    slot.valid = true;
+    slot.has_sibling = found;
+    if (found) slot.sibling_stat = sibling_stat;
+  }
+  if (!found) return false;
+  *out = sibling_stat;
+  return true;
+}
+
+void prestat_bare_alias_targets(const char* wanted, AliasContext* ctx) {
+  if (!wanted || wanted[0] == '\0') return;
+#if defined(__LP64__)
+  static constexpr const char* kDirs[] = {
+      "/system/lib64/", "/apex/com.android.runtime/lib64/bionic/", "/system_ext/lib64/",
+      "/apex/com.android.art/lib64/", "/apex/com.android.i18n/lib64/"};
+#else
+  static constexpr const char* kDirs[] = {"/system/lib/", "/apex/com.android.runtime/lib/bionic/",
+                                          "/system_ext/lib/", "/apex/com.android.art/lib/",
+                                          "/apex/com.android.i18n/lib/"};
+#endif
+  const size_t wanted_len = strlen(wanted);
+  char candidate[PATH_MAX];
+  for (const char* dir : kDirs) {
+    const size_t dir_len = strlen(dir);
+    if (dir_len + wanted_len >= sizeof(candidate)) continue;
+    memcpy(candidate, dir, dir_len);
+    memcpy(candidate + dir_len, wanted, wanted_len + 1);
+    struct stat st{};
+    if (stat(candidate, &st) == 0 && S_ISREG(st.st_mode)) ctx->add_prestat(st);
+  }
+}
+
+bool alias_named(const struct dl_phdr_info* info, const char* wanted, AliasContext* ctx) {
+  if (!info->dlpi_name || info->dlpi_name[0] != '/' || strstr(info->dlpi_name, "!/") != nullptr)
+    return false;
+  struct stat sibling_stat{};
+  bool have_sibling = false;
+  if (!ctx->has_slash) {
+    const char* slash = strrchr(info->dlpi_name, '/');
+    if (slash) {
+      const size_t dir_len = static_cast<size_t>(slash - info->dlpi_name);
+      have_sibling = stat_sibling_cached(info->dlpi_name, dir_len, wanted, ctx, &sibling_stat);
+    }
+  }
+  if (ctx->prestat_count == 0 && !have_sibling) return false;
+  struct stat info_stat{};
+  if (stat(info->dlpi_name, &info_stat) != 0) return false;
+  for (size_t i = 0; i < ctx->prestat_count; ++i) {
+    if (same_file_identity(ctx->prestats[i], info_stat)) return true;
+  }
+  return have_sibling && same_file_identity(sibling_stat, info_stat);
+}
+
 // Reads the tables of a system object named as library: by the same path or file name, or a soname
-// that is that file name. Two files may share either, so every such object is a candidate. One
+// that is that file name (or, in the ZAPTS/symlink alias pass, a loaded bundle sharing the same
+// file identity on disk). Two files may share either, so every such object is a candidate. One
 // without symbol or hash tables cannot define a symbol.
-bool named_tables(const struct dl_phdr_info* info, const char* library, HostTables* tables) {
+bool named_tables(const struct dl_phdr_info* info, const char* library, bool alias_pass,
+                  AliasContext* alias_ctx, HostTables* tables) {
+  const char* wanted = base_name(library);
+  const bool path_direct = info->dlpi_name && (strcmp(info->dlpi_name, library) == 0 ||
+                                               strcmp(base_name(info->dlpi_name), wanted) == 0);
+  if (alias_pass) {
+    if (path_direct || !alias_ctx || !alias_named(info, wanted, alias_ctx)) return false;
+  }
   // The first PT_DYNAMIC, the one Bionic's phdr_table_get_dynamic_section takes.
   const ElfW(Phdr)* dynamic = nullptr;
   for (size_t i = 0; i < info->dlpi_phnum && !dynamic; ++i)
@@ -189,11 +312,9 @@ bool named_tables(const struct dl_phdr_info* info, const char* library, HostTabl
   const size_t count = dynamic->p_memsz / sizeof(ElfW(Dyn));
   if (!entries || count == 0 || !readable_array(*tables, entries, count)) return false;
   read_tables(info, entries, count, tables);
-  const char* wanted = base_name(library);
   const char* soname = tables->strings ? string_of(*tables, tables->soname_offset) : nullptr;
-  const bool named = (info->dlpi_name && (strcmp(info->dlpi_name, library) == 0 ||
-                                          strcmp(base_name(info->dlpi_name), wanted) == 0)) ||
-                     (soname && strcmp(soname, wanted) == 0);
+  const bool soname_direct = soname && strcmp(soname, wanted) == 0;
+  const bool named = alias_pass ? !soname_direct : (path_direct || soname_direct);
   return named && tables->symbols && tables->strings && (tables->gnu_hash || tables->sysv_hash);
 }
 
@@ -412,6 +533,8 @@ struct CandidateSearch {
   const char* library;
   const char* name;
   const char* version;
+  AliasContext* alias_ctx = nullptr;
+  bool alias_pass = false;
   HostCandidate* candidates = nullptr;
   size_t count = 0;
   size_t capacity = 0;
@@ -434,7 +557,8 @@ struct CandidateSearch {
 int find_candidates(struct dl_phdr_info* info, size_t, void* opaque) {
   auto* search = static_cast<CandidateSearch*>(opaque);
   HostTables tables;
-  if (!named_tables(info, search->library, &tables)) return 0;
+  if (!named_tables(info, search->library, search->alias_pass, search->alias_ctx, &tables))
+    return 0;
   size_t loads = 0;
   for (size_t i = 0; i < info->dlpi_phnum; ++i)
     if (info->dlpi_phdr[i].p_type == PT_LOAD) ++loads;
@@ -651,7 +775,35 @@ HostImportResult find_host_import(Context* context, ImageState* image, uint32_t 
       // Every object the library name could mean, and each one's own entry for the symbol, copied
       // inside the system linker's callback.
       CandidateSearch search(entry->library, name, version);
-      (void)host_iterate_phdr(find_candidates, &search);
+      {
+        CallbackGuard callback_scope(image);
+        (void)host_iterate_phdr(find_candidates, &search);
+      }
+      size_t defining = 0;
+      for (size_t i = 0; !search.no_memory && i < search.count; ++i)
+        if (search.candidates[i].defined) ++defining;
+      if (!search.no_memory && defining == 0) {
+        AliasContext alias_ctx{};
+        alias_ctx.has_slash = strchr(entry->library, '/') != nullptr;
+        struct stat path_stat{};
+        if (!alias_ctx.has_slash) {
+          prestat_bare_alias_targets(base_name(entry->library), &alias_ctx);
+        } else if (stat(entry->library, &path_stat) == 0 && S_ISREG(path_stat.st_mode)) {
+          alias_ctx.add_prestat(path_stat);
+        }
+        if (!alias_ctx.has_slash || alias_ctx.prestat_count > 0) {
+          search.alias_pass = true;
+          search.alias_ctx = &alias_ctx;
+          {
+            CallbackGuard callback_scope(image);
+            (void)host_iterate_phdr(find_candidates, &search);
+          }
+          search.alias_ctx = nullptr;
+          defining = 0;
+          for (size_t i = 0; !search.no_memory && i < search.count; ++i)
+            if (search.candidates[i].defined) ++defining;
+        }
+      }
       if (search.no_memory) {
         // The first failure is the operation's: a NO_MEMORY, not a refusal, so no reason is
         // recorded (failed, not refused).
@@ -661,9 +813,6 @@ HostImportResult find_host_import(Context* context, ImageState* image, uint32_t 
         result.failed = true;
         return result;
       }
-      size_t defining = 0;
-      for (size_t i = 0; i < search.count; ++i)
-        if (search.candidates[i].defined) ++defining;
       // Not defined by any of them (a library one needs may define it): no binding.
       if (defining == 0) continue;
       // Before the host call, over every candidate: whichever one the import's handle turns out
@@ -708,8 +857,11 @@ HostImportResult find_host_import(Context* context, ImageState* image, uint32_t 
       }
     }
     if (reason) {
-      host_log_error("yukilinker: host import %s from %s refused: %s", name, entry->library,
-                     reason.text);
+      {
+        CallbackGuard callback_scope(image);
+        host_log_error("yukilinker: host import %s from %s refused: %s", name, entry->library,
+                       reason.text);
+      }
       result.refused = true;
       result.reason = reason.reason;
       (void)snprintf(result.library, sizeof(result.library), "%s", entry->library);

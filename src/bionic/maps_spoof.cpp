@@ -7,6 +7,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <string_view>
 
 #include "../../include/yukilinker.h"
 #include "bionic_internal.hpp"
@@ -37,6 +39,7 @@ struct MapRange {
   uintptr_t start = 0;
   uintptr_t end = 0;
   int prot = 0;
+  size_t readable_bytes = std::numeric_limits<size_t>::max();
 };
 
 class MapRangeList {
@@ -146,28 +149,135 @@ class MapRangeList {
   return prot;
 }
 
-[[nodiscard]] bool parse_maps_columns(const char* line, size_t len, uintptr_t& start,
-                                      uintptr_t& end, int& prot, bool& is_private,
-                                      const char*& path_out) noexcept {
+struct ParsedMapLine {
+  uintptr_t start = 0;
+  uintptr_t end = 0;
+  uint64_t offset = 0;
+  uint64_t dev = 0;
+  uint64_t inode = 0;
+  int prot = 0;
+  bool is_private = false;
+  std::string_view path;
+};
+
+[[nodiscard]] bool parse_maps_columns(const char* line, size_t len, ParsedMapLine& out) noexcept {
   unsigned long long raw_start = 0;
   unsigned long long raw_end = 0;
+  unsigned long long raw_offset = 0;
+  unsigned int major = 0;
+  unsigned int minor = 0;
+  unsigned long long raw_inode = 0;
   char perms[5] = {};
   int after_inode = 0;
-  if (sscanf(line, "%llx-%llx %4s %*s %*s %*s%n", &raw_start, &raw_end, perms, &after_inode) < 3)
+  if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu%n", &raw_start, &raw_end, perms, &raw_offset,
+             &major, &minor, &raw_inode, &after_inode) < 7)
     return false;
   const size_t bounded_len = strnlen(line, len);
   const size_t after_off = static_cast<size_t>(after_inode);
   if (raw_end <= raw_start || raw_end > UINTPTR_MAX || after_inode <= 0 || after_off > bounded_len)
     return false;
-  start = static_cast<uintptr_t>(raw_start);
-  end = static_cast<uintptr_t>(raw_end);
-  prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
-         (perms[2] == 'x' ? PROT_EXEC : 0);
-  is_private = (perms[3] == 'p');
   size_t idx = after_off;
   while (idx < bounded_len && (line[idx] == ' ' || line[idx] == '\t')) ++idx;
-  path_out = line + idx;
+  size_t end_idx = bounded_len;
+  while (end_idx > idx && (line[end_idx - 1] == '\n' || line[end_idx - 1] == '\r')) --end_idx;
+  out.start = static_cast<uintptr_t>(raw_start);
+  out.end = static_cast<uintptr_t>(raw_end);
+  out.offset = static_cast<uint64_t>(raw_offset);
+  out.dev = static_cast<uint64_t>(makedev(major, minor));
+  out.inode = static_cast<uint64_t>(raw_inode);
+  out.prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+             (perms[2] == 'x' ? PROT_EXEC : 0);
+  out.is_private = (perms[3] == 'p');
+  out.path = std::string_view(line + idx, end_idx - idx);
   return true;
+}
+
+[[nodiscard]] uint64_t compute_safe_file_end(const struct stat& st, size_t pg) noexcept {
+  if (!S_ISREG(st.st_mode) || st.st_size < 0) return std::numeric_limits<uint64_t>::max();
+  const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
+  if (file_bytes == 0) return 0;
+  const uint64_t step = pg != 0 ? static_cast<uint64_t>(pg) : 4096U;
+  if (file_bytes > std::numeric_limits<uint64_t>::max() - (step - 1U))
+    return std::numeric_limits<uint64_t>::max();
+  return (file_bytes + (step - 1U)) & ~(step - 1U);
+}
+
+[[nodiscard]] size_t compute_readable_bytes(uint64_t entry_offset, size_t span,
+                                            uint64_t safe_file_end) noexcept {
+  if (entry_offset >= safe_file_end) return 0;
+  if (safe_file_end - entry_offset < span) return static_cast<size_t>(safe_file_end - entry_offset);
+  return span;
+}
+
+class FileEndCache {
+ public:
+  [[nodiscard]] uint64_t lookup(uint64_t dev, uint64_t inode, std::string_view path,
+                                size_t pg) noexcept {
+    if (inode == 0 || path.empty() || path.front() != '/')
+      return std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < count_; ++i) {
+      if (entries_[i].dev == dev && entries_[i].inode == inode) return entries_[i].safe_file_end;
+    }
+    uint64_t safe_end = std::numeric_limits<uint64_t>::max();
+    char path_buf[4096];
+    if (path.size() < sizeof(path_buf)) {
+      memcpy(path_buf, path.data(), path.size());
+      path_buf[path.size()] = '\0';
+      struct stat st{};
+      if (stat(path_buf, &st) == 0 && static_cast<uint64_t>(st.st_dev) == dev &&
+          static_cast<uint64_t>(st.st_ino) == inode) {
+        safe_end = compute_safe_file_end(st, pg);
+      }
+    }
+    if (count_ < std::size(entries_)) {
+      entries_[count_++] = {dev, inode, safe_end};
+    }
+    return safe_end;
+  }
+
+ private:
+  struct Entry {
+    uint64_t dev = 0;
+    uint64_t inode = 0;
+    uint64_t safe_file_end = std::numeric_limits<uint64_t>::max();
+  };
+  Entry entries_[32]{};
+  size_t count_ = 0;
+};
+
+[[nodiscard]] std::string_view strip_deleted_suffix(std::string_view path) noexcept {
+  constexpr std::string_view kDeleted = " (deleted)";
+  if (path.size() > kDeleted.size() &&
+      path.substr(path.size() - kDeleted.size()) == kDeleted) {
+    path.remove_suffix(kDeleted.size());
+  }
+  return path;
+}
+
+[[nodiscard]] std::string_view extract_compat_anon_target(std::string_view vma_path) noexcept {
+  constexpr std::string_view kPrefix18 = "[anon:16k:";
+  if (vma_path.size() > kPrefix18.size() + 1U &&
+      vma_path.substr(0, kPrefix18.size()) == kPrefix18 && vma_path.back() == ']') {
+    auto inner = vma_path.substr(kPrefix18.size(), vma_path.size() - kPrefix18.size() - 1U);
+    return strip_deleted_suffix(inner);
+  }
+  constexpr std::string_view kPrefixLegacy = "[anon:";
+  constexpr std::string_view kSuffixLegacy = " (compat loaded)]";
+  if (vma_path.size() > kPrefixLegacy.size() + kSuffixLegacy.size() &&
+      vma_path.substr(0, kPrefixLegacy.size()) == kPrefixLegacy &&
+      vma_path.substr(vma_path.size() - kSuffixLegacy.size()) == kSuffixLegacy) {
+    auto inner = vma_path.substr(kPrefixLegacy.size(),
+                                 vma_path.size() - kPrefixLegacy.size() - kSuffixLegacy.size());
+    return strip_deleted_suffix(inner);
+  }
+  return {};
+}
+
+[[nodiscard]] bool matches_compat_anon_target(std::string_view vma_path,
+                                              std::string_view target_path) noexcept {
+  const std::string_view inner = extract_compat_anon_target(vma_path);
+  if (inner.empty()) return false;
+  return target_path.empty() ? true : (inner == target_path);
 }
 
 #if defined(__aarch64__)
@@ -215,40 +325,46 @@ int anonymize_ranges(const MapRange* ranges, size_t nr) noexcept {
 #endif
     void* copy = mmap(nullptr, size, map_prot, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (copy == MAP_FAILED) continue;
+    const size_t copy_bytes = std::min(size, ranges[i].readable_bytes);
     const bool added_read = (ranges[i].prot & PROT_READ) == 0;
-    if (added_read && mprotect(addr, size, ranges[i].prot | PROT_READ) != 0) {
-      munmap(copy, size);
-      continue;
-    }
+    if (copy_bytes > 0) {
+      if (added_read && mprotect(addr, copy_bytes, ranges[i].prot | PROT_READ) != 0) {
+        munmap(copy, size);
+        continue;
+      }
 #if defined(__aarch64__)
-    if (is_mte) {
-      copy_mte_granules(reinterpret_cast<uintptr_t>(copy), ranges[i].start, size);
-    } else {
-      memcpy(copy, addr, size);
-    }
+      if (is_mte) {
+        copy_mte_granules(reinterpret_cast<uintptr_t>(copy), ranges[i].start, copy_bytes);
+      } else {
+        memcpy(copy, addr, copy_bytes);
+      }
 #else
-    memcpy(copy, addr, size);
+      memcpy(copy, addr, copy_bytes);
 #endif
-    if (added_read && mprotect(addr, size, ranges[i].prot) != 0) {
-      log_error("maps-spoof: failed to restore source protection");
-      munmap(copy, size);
-      continue;
     }
+    auto restore_source_prot = [&]() noexcept {
+      if (added_read && copy_bytes > 0) {
+        (void)mprotect(addr, copy_bytes, ranges[i].prot);
+      }
+    };
     if ((ranges[i].prot & PROT_EXEC) != 0) {
       __builtin___clear_cache(reinterpret_cast<char*>(copy), reinterpret_cast<char*>(copy) + size);
     }
     if (mprotect(copy, size, ranges[i].prot) != 0) {
       log_error("maps-spoof: failed to preflight anonymous protection");
+      restore_source_prot();
       munmap(copy, size);
       continue;
     }
     const bool exec_without_read = added_read && (ranges[i].prot & PROT_EXEC) != 0;
     if (exec_without_read && mprotect(copy, size, ranges[i].prot | PROT_READ) != 0) {
       log_error("maps-spoof: failed to stage readable exec protection");
+      restore_source_prot();
       munmap(copy, size);
       continue;
     }
     if (mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr) == MAP_FAILED) {
+      restore_source_prot();
       munmap(copy, size);
       continue;
     }
@@ -256,11 +372,11 @@ int anonymize_ranges(const MapRange* ranges, size_t nr) noexcept {
       __builtin___clear_cache(reinterpret_cast<char*>(addr),
                               reinterpret_cast<char*>(ranges[i].start + size));
     }
+    ++done;
     if (exec_without_read && mprotect(addr, size, ranges[i].prot) != 0) {
       log_error("maps-spoof: failed to restore execute-only protection");
       continue;
     }
-    ++done;
   }
   return done;
 }
@@ -275,20 +391,26 @@ struct LoadedObjectScan {
   LoadSpan loads[64]{};
   size_t count = 0;
   bool found = false;
+  char dlpi_name[4096]{};
+  size_t dlpi_name_len = 0;
 };
 
 int collect_loaded_object(struct dl_phdr_info* info, size_t, void* data) noexcept {
   auto* scan = static_cast<LoadedObjectScan*>(data);
+  if (info == nullptr || info->dlpi_phdr == nullptr) return 0;
   const size_t pg = page_size();
   if (pg == 0) return 0;
 
   bool contains = false;
   for (size_t i = 0; i < info->dlpi_phnum; ++i) {
     const ElfW(Phdr) & ph = info->dlpi_phdr[i];
-    if (ph.p_type != PT_LOAD) continue;
+    if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
     const uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
-    if (ph.p_memsz > UINTPTR_MAX - start) continue;
-    if (scan->address >= start && scan->address < start + ph.p_memsz) {
+    if (ph.p_memsz > UINTPTR_MAX - start || start + ph.p_memsz > UINTPTR_MAX - (pg - 1U))
+      continue;
+    const uintptr_t seg_start = page_down(start, pg);
+    const uintptr_t seg_end = page_up(start + ph.p_memsz, pg);
+    if (scan->address >= seg_start && scan->address < seg_end) {
       contains = true;
       break;
     }
@@ -296,16 +418,22 @@ int collect_loaded_object(struct dl_phdr_info* info, size_t, void* data) noexcep
   if (!contains) return 0;
 
   scan->found = true;
+  if (info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') {
+    const std::string_view cleaned = strip_deleted_suffix(info->dlpi_name);
+    if (!cleaned.empty() && cleaned.size() < sizeof(scan->dlpi_name)) {
+      memcpy(scan->dlpi_name, cleaned.data(), cleaned.size());
+      scan->dlpi_name[cleaned.size()] = '\0';
+      scan->dlpi_name_len = cleaned.size();
+    }
+  }
   for (size_t i = 0; i < info->dlpi_phnum; ++i) {
     const ElfW(Phdr) & ph = info->dlpi_phdr[i];
-    if (ph.p_type != PT_LOAD || ph.p_filesz == 0) continue;
-    const uintptr_t file_start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
-    if (ph.p_filesz > UINTPTR_MAX - file_start ||
-        file_start + ph.p_filesz > UINTPTR_MAX - (pg - 1U))
+    if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+    const uintptr_t seg_start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+    if (ph.p_memsz > UINTPTR_MAX - seg_start || seg_start + ph.p_memsz > UINTPTR_MAX - (pg - 1U))
       continue;
     if (scan->count < std::size(scan->loads)) {
-      scan->loads[scan->count++] = {page_down(file_start, pg),
-                                    page_up(file_start + ph.p_filesz, pg)};
+      scan->loads[scan->count++] = {page_down(seg_start, pg), page_up(seg_start + ph.p_memsz, pg)};
     }
   }
   return 1;
@@ -332,33 +460,90 @@ extern "C" int yukilinker_c_bionic_spoof_loaded_object_maps(uintptr_t address, b
     return 0;
   if (!private_only) log_info("maps-spoof: loaded objects are private mappings");
 
-  ProcMaps maps;
-  if (!scan_proc_maps(maps)) return 0;
-
-  bool have_target = false;
+  FILE* fp = fopen("/proc/self/maps", "re");
+  if (fp == nullptr) return 0;
+  char* line = nullptr;
+  size_t cap = 0;
+  bool have_file_target = false;
+  bool have_compat_target = false;
   uint64_t target_dev = 0;
   uint64_t target_inode = 0;
-  for (const auto& entry : maps) {
+  char compat_target_buf[4096];
+  size_t compat_target_len = 0;
+  auto set_compat_target = [&](std::string_view candidate) noexcept {
+    if (candidate.empty() || candidate.size() >= sizeof(compat_target_buf)) return;
+    memcpy(compat_target_buf, candidate.data(), candidate.size());
+    compat_target_buf[candidate.size()] = '\0';
+    compat_target_len = candidate.size();
+    have_compat_target = true;
+  };
+
+  while (getline(&line, &cap, fp) >= 0) {
+    ParsedMapLine entry{};
+    if (!parse_maps_columns(line, cap, entry)) continue;
     if (address >= entry.start && address < entry.end) {
-      if (entry.inode == 0) return 0;
-      target_dev = entry.dev;
-      target_inode = entry.inode;
-      have_target = true;
+      if (entry.inode != 0) {
+        target_dev = entry.dev;
+        target_inode = entry.inode;
+        have_file_target = true;
+        set_compat_target(strip_deleted_suffix(entry.path));
+      } else {
+        set_compat_target(extract_compat_anon_target(entry.path));
+      }
+      if (!have_compat_target && scan.dlpi_name_len > 0) {
+        set_compat_target(std::string_view(scan.dlpi_name, scan.dlpi_name_len));
+      }
       break;
     }
   }
-  if (!have_target) return 0;
+  if (have_compat_target && !have_file_target && compat_target_buf[0] == '/') {
+    struct stat st{};
+    if (stat(compat_target_buf, &st) == 0 && st.st_ino != 0) {
+      target_dev = static_cast<uint64_t>(st.st_dev);
+      target_inode = static_cast<uint64_t>(st.st_ino);
+      have_file_target = true;
+    }
+  }
+  if (!have_file_target && !have_compat_target) {
+    std::free(line);
+    (void)fclose(fp);
+    return 0;
+  }
 
+  rewind(fp);
+  const size_t pg = page_size() != 0 ? page_size() : 4096U;
+  const std::string_view compat_target(compat_target_buf, compat_target_len);
+  FileEndCache end_cache;
   MapRangeList ranges;
-  for (const auto& entry : maps) {
-    if (entry.end <= entry.start || entry.dev != target_dev || entry.inode != target_inode)
-      continue;
+  bool oom = false;
+  while (getline(&line, &cap, fp) >= 0) {
+    ParsedMapLine entry{};
+    if (!parse_maps_columns(line, cap, entry)) continue;
     if (private_only && !entry.is_private) continue;
     if (!overlaps_any_load(scan, entry.start, entry.end)) continue;
-    if (!ranges.push_back(
-            {entry.start, entry.end, enrich_prot(entry.start, entry.end, entry.perms)}))
-      return 0;
+    const bool file_match =
+        (have_file_target && target_inode != 0 && entry.dev == target_dev &&
+         entry.inode == target_inode) ||
+        (!have_file_target && have_compat_target && entry.inode != 0 &&
+         strip_deleted_suffix(entry.path) == compat_target);
+    const bool compat_match = !file_match && have_compat_target && entry.inode == 0 &&
+                              matches_compat_anon_target(entry.path, compat_target);
+    if (!file_match && !compat_match) continue;
+    const size_t span = entry.end - entry.start;
+    size_t readable_bytes = span;
+    if (file_match) {
+      const uint64_t safe_end = end_cache.lookup(entry.dev, entry.inode, entry.path, pg);
+      readable_bytes = compute_readable_bytes(entry.offset, span, safe_end);
+    }
+    if (!ranges.push_back({entry.start, entry.end, enrich_prot(entry.start, entry.end, entry.prot),
+                           readable_bytes})) {
+      oom = true;
+      break;
+    }
   }
+  std::free(line);
+  (void)fclose(fp);
+  if (oom) return 0;
 
   const int done = anonymize_ranges(ranges.data(), ranges.size());
   log_info("maps-spoof: anonymized %d/%zu loaded-object segment(s)", done, ranges.size());
@@ -369,6 +554,8 @@ extern "C" int yukilinker_c_bionic_spoof_virtual_maps(const char* path_substr, b
   using namespace yukilinker::bionic::detail;
   if (path_substr == nullptr || path_substr[0] == '\0') return 0;
   MapRangeList ranges;
+  FileEndCache end_cache;
+  const size_t pg = page_size() != 0 ? page_size() : 4096U;
 
   FILE* fp = fopen("/proc/self/maps", "re");
   if (fp == nullptr) return 0;
@@ -378,16 +565,25 @@ extern "C" int yukilinker_c_bionic_spoof_virtual_maps(const char* path_substr, b
   for (;;) {
     const ssize_t len = getline(&line, &cap, fp);
     if (len < 0) break;
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    int prot = 0;
-    bool is_private = false;
-    const char* path = nullptr;
-    if (!parse_maps_columns(line, static_cast<size_t>(len), start, end, prot, is_private, path))
-      continue;
-    if (path[0] == '\0' || path[0] == '\n' || strstr(path, path_substr) == nullptr) continue;
-    if (private_only && !is_private) continue;
-    if (!ranges.push_back({start, end, enrich_prot(start, end, prot)})) {
+    ParsedMapLine entry{};
+    if (!parse_maps_columns(line, static_cast<size_t>(len), entry)) continue;
+    if (entry.path.empty()) continue;
+    char path_buf[4096];
+    const bool matches =
+        entry.path.size() < sizeof(path_buf)
+            ? (memcpy(path_buf, entry.path.data(), entry.path.size()),
+               path_buf[entry.path.size()] = '\0', strstr(path_buf, path_substr) != nullptr)
+            : (entry.path.find(path_substr) != std::string_view::npos);
+    if (!matches) continue;
+    if (private_only && !entry.is_private) continue;
+    const size_t span = entry.end - entry.start;
+    size_t readable_bytes = span;
+    if (entry.inode != 0) {
+      const uint64_t safe_end = end_cache.lookup(entry.dev, entry.inode, entry.path, pg);
+      readable_bytes = compute_readable_bytes(entry.offset, span, safe_end);
+    }
+    if (!ranges.push_back({entry.start, entry.end, enrich_prot(entry.start, entry.end, entry.prot),
+                           readable_bytes})) {
       oom = true;
       break;
     }
@@ -407,20 +603,55 @@ extern "C" int yukilinker_c_bionic_spoof_fd_maps(int fd, bool private_only) {
   struct stat st{};
   if (fd < 0 || fstat(fd, &st) != 0) return 0;
 
-  ProcMaps maps;
-  if (!scan_proc_maps(maps)) return 0;
+  char fd_link[64];
+  char fd_target_buf[4096];
+  std::string_view fd_target;
+  if (snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", fd) > 0) {
+    const ssize_t n = readlink(fd_link, fd_target_buf, sizeof(fd_target_buf) - 1);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(fd_target_buf) - 1) {
+      fd_target = std::string_view(fd_target_buf, static_cast<size_t>(n));
+      constexpr std::string_view kDeleted = " (deleted)";
+      if (fd_target.size() > kDeleted.size() &&
+          fd_target.substr(fd_target.size() - kDeleted.size()) == kDeleted) {
+        fd_target.remove_suffix(kDeleted.size());
+      }
+    }
+  }
+
+  FILE* fp = fopen("/proc/self/maps", "re");
+  if (fp == nullptr) return 0;
 
   const uint64_t target_dev = static_cast<uint64_t>(st.st_dev);
   const uint64_t target_inode = static_cast<uint64_t>(st.st_ino);
+  const size_t pg = page_size() != 0 ? page_size() : 4096U;
+  const uint64_t safe_file_end = compute_safe_file_end(st, pg);
   MapRangeList ranges;
-  for (const auto& entry : maps) {
-    if (entry.end <= entry.start || entry.dev != target_dev || entry.inode != target_inode)
-      continue;
+  char* line = nullptr;
+  size_t cap = 0;
+  bool oom = false;
+  for (;;) {
+    const ssize_t len = getline(&line, &cap, fp);
+    if (len < 0) break;
+    ParsedMapLine entry{};
+    if (!parse_maps_columns(line, static_cast<size_t>(len), entry)) continue;
     if (private_only && !entry.is_private) continue;
-    if (!ranges.push_back(
-            {entry.start, entry.end, enrich_prot(entry.start, entry.end, entry.perms)}))
-      return 0;
+    const bool file_match =
+        target_inode != 0 && entry.dev == target_dev && entry.inode == target_inode;
+    const bool compat_match = !file_match && entry.inode == 0 && !fd_target.empty() &&
+                              matches_compat_anon_target(entry.path, fd_target);
+    if (!file_match && !compat_match) continue;
+    const size_t span = entry.end - entry.start;
+    const size_t readable_bytes =
+        file_match ? compute_readable_bytes(entry.offset, span, safe_file_end) : span;
+    if (!ranges.push_back({entry.start, entry.end, enrich_prot(entry.start, entry.end, entry.prot),
+                           readable_bytes})) {
+      oom = true;
+      break;
+    }
   }
+  std::free(line);
+  (void)fclose(fp);
+  if (oom) return 0;
 
   const int done = anonymize_ranges(ranges.data(), ranges.size());
   log_info("maps-spoof: anonymized %d/%zu segment(s) for fd=%d", done, ranges.size(), fd);
@@ -439,16 +670,11 @@ extern "C" int yukilinker_c_bionic_name_anonymous_exec(const char* anon_name) {
   for (;;) {
     const ssize_t len = getline(&line, &cap, fp);
     if (len < 0) break;
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    int prot = 0;
-    bool is_private = false;
-    const char* path = nullptr;
-    if (!parse_maps_columns(line, static_cast<size_t>(len), start, end, prot, is_private, path))
-      continue;
-    if ((prot & PROT_EXEC) == 0) continue;
-    if (path[0] != '\0' && path[0] != '\n' && path[0] != '\r') continue;
-    if (!ranges.push_back({start, end, prot})) {
+    ParsedMapLine entry{};
+    if (!parse_maps_columns(line, static_cast<size_t>(len), entry)) continue;
+    if ((entry.prot & PROT_EXEC) == 0) continue;
+    if (!entry.path.empty()) continue;
+    if (!ranges.push_back({entry.start, entry.end, entry.prot})) {
       oom = true;
       break;
     }

@@ -143,38 +143,49 @@ void ProcMaps::sort_by_start() noexcept {
 }
 
 bool scan_proc_maps(ProcMaps& out, int* out_errno) noexcept {
-  out.clear();
-  errno = 0;
-  FILE* stream = fopen("/proc/self/maps", "re");
-  if (stream == nullptr) {
-    if (out_errno != nullptr) *out_errno = errno != 0 ? errno : EIO;
-    return false;
-  }
+  constexpr int kMaxAttempts = 4;
   char* line = nullptr;
   size_t capacity = 0;
   int failure = 0;
-  for (;;) {
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    out.clear();
     errno = 0;
-    const ssize_t length = getline(&line, &capacity, stream);
-    const int read_error = errno;
-    const bool failed = ferror(stream) != 0;
-    if (failed || length < 0) {
-      if (failed || !feof(stream)) failure = read_error != 0 ? read_error : EIO;
+    FILE* stream = fopen("/proc/self/maps", "re");
+    if (stream == nullptr) {
+      failure = errno != 0 ? errno : EIO;
       break;
     }
-    ProcMapEntry entry{};
-    if (!parse_maps_line(line, static_cast<size_t>(length), entry) ||
-        (!out.empty() && entry.start < out.back().end)) {
-      failure = EINVAL;
-      break;
+    failure = 0;
+    bool retry = false;
+    for (;;) {
+      errno = 0;
+      const ssize_t length = getline(&line, &capacity, stream);
+      const int read_error = errno;
+      const bool failed = ferror(stream) != 0;
+      if (failed || length < 0) {
+        if (failed || !feof(stream)) failure = read_error != 0 ? read_error : EIO;
+        break;
+      }
+      ProcMapEntry entry{};
+      if (!parse_maps_line(line, static_cast<size_t>(length), entry)) {
+        failure = EINVAL;
+        break;
+      }
+      if (!out.empty() && entry.start < out.back().end) {
+        // Concurrent VMA changes can make seq_file restart out of order.
+        failure = EINVAL;
+        retry = true;
+        break;
+      }
+      if (!out.push_back(entry)) {
+        failure = ENOMEM;
+        break;
+      }
     }
-    if (!out.push_back(entry)) {
-      failure = ENOMEM;
-      break;
-    }
+    if (fclose(stream) != 0 && failure == 0) failure = errno != 0 ? errno : EIO;
+    if (!retry || attempt + 1 >= kMaxAttempts) break;
   }
   std::free(line);
-  if (fclose(stream) != 0 && failure == 0) failure = errno != 0 ? errno : EIO;
   if (out_errno != nullptr) *out_errno = failure;
   if (failure != 0) {
     out.clear();
