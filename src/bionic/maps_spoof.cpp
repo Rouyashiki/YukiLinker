@@ -245,10 +245,18 @@ class FileEndCache {
   size_t count_ = 0;
 };
 
+[[nodiscard]] bool starts_with(std::string_view sv, std::string_view prefix) noexcept {
+  return sv.size() >= prefix.size() && std::memcmp(sv.data(), prefix.data(), prefix.size()) == 0;
+}
+
+[[nodiscard]] bool ends_with(std::string_view sv, std::string_view suffix) noexcept {
+  return sv.size() >= suffix.size() &&
+         std::memcmp(sv.data() + (sv.size() - suffix.size()), suffix.data(), suffix.size()) == 0;
+}
+
 [[nodiscard]] std::string_view strip_deleted_suffix(std::string_view path) noexcept {
   constexpr std::string_view kDeleted = " (deleted)";
-  if (path.size() > kDeleted.size() &&
-      path.substr(path.size() - kDeleted.size()) == kDeleted) {
+  if (path.size() > kDeleted.size() && ends_with(path, kDeleted)) {
     path.remove_suffix(kDeleted.size());
   }
   return path;
@@ -256,17 +264,17 @@ class FileEndCache {
 
 [[nodiscard]] std::string_view extract_compat_anon_target(std::string_view vma_path) noexcept {
   constexpr std::string_view kPrefix18 = "[anon:16k:";
-  if (vma_path.size() > kPrefix18.size() + 1U &&
-      vma_path.substr(0, kPrefix18.size()) == kPrefix18 && vma_path.back() == ']') {
-    auto inner = vma_path.substr(kPrefix18.size(), vma_path.size() - kPrefix18.size() - 1U);
+  if (vma_path.size() > kPrefix18.size() + 1U && starts_with(vma_path, kPrefix18) &&
+      vma_path.back() == ']') {
+    const std::string_view inner(vma_path.data() + kPrefix18.size(),
+                                 vma_path.size() - kPrefix18.size() - 1U);
     return strip_deleted_suffix(inner);
   }
   constexpr std::string_view kPrefixLegacy = "[anon:";
   constexpr std::string_view kSuffixLegacy = " (compat loaded)]";
   if (vma_path.size() > kPrefixLegacy.size() + kSuffixLegacy.size() &&
-      vma_path.substr(0, kPrefixLegacy.size()) == kPrefixLegacy &&
-      vma_path.substr(vma_path.size() - kSuffixLegacy.size()) == kSuffixLegacy) {
-    auto inner = vma_path.substr(kPrefixLegacy.size(),
+      starts_with(vma_path, kPrefixLegacy) && ends_with(vma_path, kSuffixLegacy)) {
+    const std::string_view inner(vma_path.data() + kPrefixLegacy.size(),
                                  vma_path.size() - kPrefixLegacy.size() - kSuffixLegacy.size());
     return strip_deleted_suffix(inner);
   }
@@ -406,8 +414,7 @@ int collect_loaded_object(struct dl_phdr_info* info, size_t, void* data) noexcep
     const ElfW(Phdr) & ph = info->dlpi_phdr[i];
     if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
     const uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
-    if (ph.p_memsz > UINTPTR_MAX - start || start + ph.p_memsz > UINTPTR_MAX - (pg - 1U))
-      continue;
+    if (ph.p_memsz > UINTPTR_MAX - start || start + ph.p_memsz > UINTPTR_MAX - (pg - 1U)) continue;
     const uintptr_t seg_start = page_down(start, pg);
     const uintptr_t seg_end = page_up(start + ph.p_memsz, pg);
     if (scan->address >= seg_start && scan->address < seg_end) {
@@ -521,11 +528,10 @@ extern "C" int yukilinker_c_bionic_spoof_loaded_object_maps(uintptr_t address, b
     if (!parse_maps_columns(line, cap, entry)) continue;
     if (private_only && !entry.is_private) continue;
     if (!overlaps_any_load(scan, entry.start, entry.end)) continue;
-    const bool file_match =
-        (have_file_target && target_inode != 0 && entry.dev == target_dev &&
-         entry.inode == target_inode) ||
-        (!have_file_target && have_compat_target && entry.inode != 0 &&
-         strip_deleted_suffix(entry.path) == compat_target);
+    const bool file_match = (have_file_target && target_inode != 0 && entry.dev == target_dev &&
+                             entry.inode == target_inode) ||
+                            (!have_file_target && have_compat_target && entry.inode != 0 &&
+                             strip_deleted_suffix(entry.path) == compat_target);
     const bool compat_match = !file_match && have_compat_target && entry.inode == 0 &&
                               matches_compat_anon_target(entry.path, compat_target);
     if (!file_match && !compat_match) continue;
@@ -609,12 +615,7 @@ extern "C" int yukilinker_c_bionic_spoof_fd_maps(int fd, bool private_only) {
   if (snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", fd) > 0) {
     const ssize_t n = readlink(fd_link, fd_target_buf, sizeof(fd_target_buf) - 1);
     if (n > 0 && static_cast<size_t>(n) < sizeof(fd_target_buf) - 1) {
-      fd_target = std::string_view(fd_target_buf, static_cast<size_t>(n));
-      constexpr std::string_view kDeleted = " (deleted)";
-      if (fd_target.size() > kDeleted.size() &&
-          fd_target.substr(fd_target.size() - kDeleted.size()) == kDeleted) {
-        fd_target.remove_suffix(kDeleted.size());
-      }
+      fd_target = strip_deleted_suffix(std::string_view(fd_target_buf, static_cast<size_t>(n)));
     }
   }
 
