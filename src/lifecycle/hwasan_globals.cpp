@@ -25,8 +25,10 @@ bool overlaps(uintptr_t a, size_t an, uintptr_t b, size_t bn) {
   return an && bn && (a >= b ? a - b < bn : b - a < an);
 }
 bool metadata_target(ImageState* image, uintptr_t at, size_t bytes, uintptr_t descriptors,
-                     size_t descriptor_bytes) {
-  if (overlaps(at, bytes, descriptors, descriptor_bytes)) return true;
+                     size_t descriptor_bytes, uintptr_t note_at, size_t note_bytes) {
+  if (overlaps(at, bytes, descriptors, descriptor_bytes) ||
+      overlaps(at, bytes, note_at, note_bytes))
+    return true;
   const uintptr_t bias = reinterpret_cast<uintptr_t>(image->memory.bias);
   const auto touches = [&](const void* pointer, size_t size) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
@@ -34,7 +36,7 @@ bool metadata_target(ImageState* image, uintptr_t at, size_t bytes, uintptr_t de
   };
   for (size_t i = 0; i < image->memory.program_header_count; ++i) {
     const auto& ph = image->memory.program_headers[i];
-    if ((ph.p_type == PT_NOTE || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS) &&
+    if ((ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS) &&
         overlaps(at, bytes, ph.p_vaddr, ph.p_memsz))
       return true;
   }
@@ -60,32 +62,34 @@ bool metadata_target(ImageState* image, uintptr_t at, size_t bytes, uintptr_t de
 }
 }  // namespace
 
-// compiler-rt's private hook trusts every note and descriptor it traverses.
-// Validate its entire input before invoking it, including notes preceding LLVM.
+// Match Bionic's __get_elf_note tolerance for unmapped, truncated, or zeroed PT_NOTE regions
+// while still strictly validating any real NT_LLVM_HWASAN_GLOBALS note before compiler-rt runs.
 bool validate_hwasan_globals(ImageState* image) {
   auto& memory = image->memory;
   bool found = false;
   for (size_t i = 0; i < memory.program_header_count; ++i) {
     const auto& ph = memory.program_headers[i];
-    if (ph.p_type != PT_NOTE || !ph.p_memsz) continue;
-    if (ph.p_vaddr % 4 || !readable(image, ph.p_vaddr, ph.p_memsz)) return invalid_note(ph.p_vaddr);
+    if (ph.p_type != PT_NOTE || !ph.p_memsz || (ph.p_vaddr % 4) != 0 ||
+        !readable(image, ph.p_vaddr, ph.p_memsz))
+      continue;
     size_t offset = 0;
     while (offset < ph.p_memsz) {
       const uintptr_t at = ph.p_vaddr + offset;
       const size_t left = ph.p_memsz - offset;
-      if (left < sizeof(ElfW(Nhdr))) return invalid_note(at);
+      if (left < sizeof(ElfW(Nhdr))) break;
       const auto* note = memory.bias + at;
       const uint32_t namesz = read_word(note), descsz = read_word(note + 4);
       const uint32_t type = read_word(note + 8);
+      if (namesz == 0 && descsz == 0 && type == 0) break;
       const uint64_t name_bytes = (uint64_t(namesz) + 3) & ~uint64_t{3};
       const uint64_t desc_bytes = (uint64_t(descsz) + 3) & ~uint64_t{3};
       const uint64_t total = sizeof(ElfW(Nhdr)) + name_bytes + desc_bytes;
-      if (total > left) return invalid_note(at);
+      if (total > left) break;
       const auto* name = note + sizeof(ElfW(Nhdr));
-      // compiler-rt uses strcmp when type == 3, so even a non-LLVM name must terminate.
-      if (type == 3 && (!namesz || !memchr(name, 0, namesz))) return invalid_note(at);
       if (type == 3 && namesz >= 5 && memcmp(name, "LLVM", 5) == 0) {
-        if (found || descsz != 8) return invalid_note(at);
+        if (found)
+          return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA, "multiple HWASan notes");
+        if (descsz != 8) return invalid_note(at);
         found = true;
         const auto* desc = name + name_bytes;
         int32_t first, last;
@@ -114,7 +118,8 @@ bool validate_hwasan_globals(ImageState* image) {
               target % 16 || !readable(image, target, rounded))
             return invalid_note(entry);
           // Loader metadata must remain readable through its untagged pointers.
-          if (metadata_target(image, target, rounded, begin, end - begin))
+          if (metadata_target(image, target, rounded, begin, end - begin, at,
+                              static_cast<size_t>(total)))
             return invalid_note(entry);
           // A deferred write through an untagged loader pointer cannot target
           // an already tagged global. Reject that combination before resolvers.
@@ -129,13 +134,18 @@ bool validate_hwasan_globals(ImageState* image) {
             return invalid_note(entry);
         }
         image->lifecycle.hwasan_globals = true;
+        image->lifecycle.hwasan_note_vaddr = at;
+        image->lifecycle.hwasan_note_size = static_cast<size_t>(total);
       }
       offset += static_cast<size_t>(total);
     }
   }
   if (!found) return image->lifecycle.hwasan_globals ? invalid_note(0) : true;
 #if __has_feature(hwaddress_sanitizer)
-  if (memory.program_header_count > UINT16_MAX)
+  size_t load_count = 0;
+  for (size_t i = 0; i < memory.program_header_count; ++i)
+    if (memory.program_headers[i].p_type == PT_LOAD) ++load_count;
+  if (load_count + 1 > UINT16_MAX)
     return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA, "HWASan program headers");
   return true;
 #else
@@ -147,9 +157,31 @@ bool validate_hwasan_globals(ImageState* image) {
 bool register_hwasan_globals(ImageState* image) {
 #if __has_feature(hwaddress_sanitizer)
   if (image->lifecycle.hwasan_globals && !image->lifecycle.hwasan_registered) {
-    // No user callbacks: compiler-rt only walks the validated notes and writes shadow.
-    __hwasan_library_loaded(reinterpret_cast<ElfW(Addr)>(image->memory.bias),
-                            image->memory.program_headers, image->memory.program_header_count);
+    const auto& memory = image->memory;
+    size_t load_count = 0;
+    for (size_t i = 0; i < memory.program_header_count; ++i)
+      if (memory.program_headers[i].p_type == PT_LOAD) ++load_count;
+    const size_t count = load_count + 1;
+    ElfW(Phdr) inline_phdrs[16];
+    ElfW(Phdr)* filtered =
+        count <= 16 ? inline_phdrs : static_cast<ElfW(Phdr)*>(malloc(count * sizeof(ElfW(Phdr))));
+    if (!filtered) return fail(YUKILINKER_C_NO_MEMORY, YUKILINKER_C_METADATA);
+    size_t used = 0;
+    for (size_t i = 0; i < memory.program_header_count; ++i)
+      if (memory.program_headers[i].p_type == PT_LOAD) filtered[used++] = memory.program_headers[i];
+    ElfW(Phdr) note_ph{};
+    note_ph.p_type = PT_NOTE;
+    note_ph.p_flags = PF_R;
+    note_ph.p_vaddr = image->lifecycle.hwasan_note_vaddr;
+    note_ph.p_filesz = image->lifecycle.hwasan_note_size;
+    note_ph.p_memsz = image->lifecycle.hwasan_note_size;
+    note_ph.p_align = 4;
+    filtered[used++] = note_ph;
+    // Pass only PT_LOAD segments and the single validated LLVM note so compiler-rt never walks
+    // unvalidated or stripped PT_NOTE headers.
+    __hwasan_library_loaded(reinterpret_cast<ElfW(Addr)>(memory.bias), filtered,
+                            static_cast<ElfW(Half)>(used));
+    if (filtered != inline_phdrs) free(filtered);
     image->lifecycle.hwasan_registered = true;
   }
 #else

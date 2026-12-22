@@ -45,8 +45,7 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
         image->lifecycle.memtag_stack = entry.d_un.d_val != 0;
         break;
       case 0x7000000d:  // DT_AARCH64_MEMTAG_GLOBALS
-        image->lifecycle.memtag_globals = dynamic_pointer<uint8_t>(image, entry);
-        if (!image->lifecycle.memtag_globals) return false;
+        parse->memtag_globals_vaddr = entry.d_un.d_ptr;
         image->lifecycle.has_memtag_globals = true;
         break;
       case 0x7000000f:  // DT_AARCH64_MEMTAG_GLOBALSSZ
@@ -57,10 +56,8 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
       case 0x6000000f:
       case 0x60000011:
         if (entry.d_tag != (sizeof(void*) == 8 ? 0x60000011 : 0x6000000f)) return false;
-        // A packed table outside the image is malformed; one too small for its header is
-        // refused when it is applied (apply_packed), as in the system linker.
-        image->relocations.packed = dynamic_pointer<uint8_t>(image, entry);
-        if (!image->relocations.packed) return false;
+        parse->packed_vaddr = entry.d_un.d_ptr;
+        parse->has_packed = true;
         break;
       case 0x60000010:
       case 0x60000012:
@@ -175,29 +172,36 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
         if (entry.d_un.d_val != sizeof(ElfW(Addr))) return false;
         break;
       case DT_INIT: {
-        auto* pointer =
-            entry.d_un.d_ptr == 0 ? nullptr : runtime_pointer<uint8_t>(image, entry.d_un.d_ptr);
-        if (entry.d_un.d_ptr != 0 && pointer == nullptr) return false;
-        image->lifecycle.init = reinterpret_cast<LifecycleFunction>(pointer);
+        // Execute-only code segments lack PF_R; validate_init_fini enforces PF_X.
+        uintptr_t address = 0;
+        if (entry.d_un.d_ptr != 0 &&
+            (__builtin_add_overflow(reinterpret_cast<uintptr_t>(image->memory.bias),
+                                    static_cast<uintptr_t>(entry.d_un.d_ptr), &address) ||
+             !address_space_contains(image->memory, reinterpret_cast<const void*>(address), 1)))
+          return false;
+        image->lifecycle.init = reinterpret_cast<LifecycleFunction>(address);
         break;
       }
       case DT_INIT_ARRAY:
-        image->lifecycle.init_array = runtime_pointer<LifecycleFunction>(image, entry.d_un.d_ptr);
-        if (entry.d_un.d_ptr != 0 && image->lifecycle.init_array == nullptr) return false;
+        parse->init_array_vaddr = entry.d_un.d_ptr;
+        parse->has_init_array = entry.d_un.d_ptr != 0;
         break;
       case DT_INIT_ARRAYSZ:
         parse->init_array_bytes = entry.d_un.d_val;
         break;
       case DT_FINI: {
-        auto* pointer =
-            entry.d_un.d_ptr == 0 ? nullptr : runtime_pointer<uint8_t>(image, entry.d_un.d_ptr);
-        if (entry.d_un.d_ptr != 0 && pointer == nullptr) return false;
-        image->lifecycle.fini = reinterpret_cast<LifecycleFunction>(pointer);
+        uintptr_t address = 0;
+        if (entry.d_un.d_ptr != 0 &&
+            (__builtin_add_overflow(reinterpret_cast<uintptr_t>(image->memory.bias),
+                                    static_cast<uintptr_t>(entry.d_un.d_ptr), &address) ||
+             !address_space_contains(image->memory, reinterpret_cast<const void*>(address), 1)))
+          return false;
+        image->lifecycle.fini = reinterpret_cast<LifecycleFunction>(address);
         break;
       }
       case DT_FINI_ARRAY:
-        image->lifecycle.fini_array = runtime_pointer<LifecycleFunction>(image, entry.d_un.d_ptr);
-        if (entry.d_un.d_ptr != 0 && image->lifecycle.fini_array == nullptr) return false;
+        parse->fini_array_vaddr = entry.d_un.d_ptr;
+        parse->has_fini_array = entry.d_un.d_ptr != 0;
         break;
       case DT_FINI_ARRAYSZ:
         parse->fini_array_bytes = entry.d_un.d_val;
@@ -216,23 +220,50 @@ bool parse_dynamic_tags(ImageState* image, size_t dynamic_index, DynamicParse* p
     return false;
   image->lifecycle.init_count = parse->init_array_bytes / sizeof(LifecycleFunction);
   image->lifecycle.fini_count = parse->fini_array_bytes / sizeof(LifecycleFunction);
-  if ((parse->init_array_bytes != 0 &&
-       (image->lifecycle.init_array == nullptr ||
-        !mapped_bytes(image, image->lifecycle.init_array, parse->init_array_bytes))) ||
-      (parse->fini_array_bytes != 0 &&
-       (image->lifecycle.fini_array == nullptr ||
-        !mapped_bytes(image, image->lifecycle.fini_array, parse->fini_array_bytes))))
-    return false;
+  image->lifecycle.init_array = nullptr;
+  image->lifecycle.fini_array = nullptr;
+  if (parse->init_array_bytes != 0) {
+    if (!parse->has_init_array) return false;
+    image->lifecycle.init_array =
+        runtime_pointer<LifecycleFunction>(image, parse->init_array_vaddr);
+    if (image->lifecycle.init_array == nullptr ||
+        !mapped_bytes(image, image->lifecycle.init_array, parse->init_array_bytes))
+      return false;
+  }
+  if (parse->fini_array_bytes != 0) {
+    if (!parse->has_fini_array) return false;
+    image->lifecycle.fini_array =
+        runtime_pointer<LifecycleFunction>(image, parse->fini_array_vaddr);
+    if (image->lifecycle.fini_array == nullptr ||
+        !mapped_bytes(image, image->lifecycle.fini_array, parse->fini_array_bytes))
+      return false;
+  }
 
   if (image->lifecycle.has_memtag_globals != image->lifecycle.has_memtag_globalssz) return false;
-  if (image->lifecycle.memtag_globals_bytes != 0 &&
-      (image->lifecycle.memtag_globals == nullptr ||
-       !mapped_bytes(image, image->lifecycle.memtag_globals,
-                     image->lifecycle.memtag_globals_bytes)))
+  image->lifecycle.memtag_globals = nullptr;
+  if (image->lifecycle.memtag_globals_bytes != 0) {
+    image->lifecycle.memtag_globals = runtime_pointer<uint8_t>(image, parse->memtag_globals_vaddr);
+    if (image->lifecycle.memtag_globals == nullptr ||
+        !mapped_bytes(image, image->lifecycle.memtag_globals,
+                      image->lifecycle.memtag_globals_bytes))
+      return false;
+  }
+  image->relocations.packed = nullptr;
+  if (parse->has_packed) {
+    // A packed table outside the image is malformed; one too small for its header is
+    // refused when it is applied (apply_packed), as in the system linker.
+    if (image->relocations.packed_bytes != 0) {
+      image->relocations.packed = runtime_pointer<uint8_t>(image, parse->packed_vaddr);
+      if (!image->relocations.packed ||
+          !mapped_bytes(image, image->relocations.packed, image->relocations.packed_bytes))
+        return false;
+    } else {
+      image->relocations.packed = runtime_pointer<uint8_t>(image, parse->packed_vaddr, 0);
+      if (!image->relocations.packed) return false;
+    }
+  } else if (image->relocations.packed_bytes != 0) {
     return false;
-  if (image->relocations.packed_bytes != 0 &&
-      !mapped_bytes(image, image->relocations.packed, image->relocations.packed_bytes))
-    return false;
+  }
   if (!mapped_bytes(image, image->symbols.strings, image->symbols.string_bytes)) return false;
   // One scan of the whole table, from its end.
   if (const void* last = memrchr(image->symbols.strings, 0, image->symbols.string_bytes))
@@ -294,8 +325,11 @@ size_t symbol_count_from_gnu(ImageState* image, const uint32_t* table) {
   const uint32_t* chains = buckets + bucket_count;
 
   uint32_t largest_bucket = 0;
-  for (uint32_t i = 0; i < bucket_count; ++i) largest_bucket = std::max(buckets[i], largest_bucket);
-  if (largest_bucket < first_hashed_symbol) return first_hashed_symbol;
+  for (uint32_t i = 0; i < bucket_count; ++i) {
+    if (buckets[i] != 0 && buckets[i] < first_hashed_symbol) return 0;
+    largest_bucket = std::max(buckets[i], largest_bucket);
+  }
+  if (largest_bucket == 0) return first_hashed_symbol != 0 ? first_hashed_symbol : 1;
 
   size_t symbol_index = largest_bucket;
   for (;;) {
@@ -326,11 +360,14 @@ bool establish_symbol_count(ImageState* image, const DynamicParse& parse) {
   image->symbols.count = sysv_count > gnu_count ? sysv_count : gnu_count;
   image->symbols.sysv_hash = parse.sysv_hash;
   image->symbols.gnu_hash = parse.gnu_hash;
-  if (image->symbols.count > size_t{1024} * 1024) return false;
   size_t symbol_bytes;
-  return image->symbols.count != 0 &&
-         !multiply_overflow(image->symbols.count, sizeof(ElfW(Sym)), &symbol_bytes) &&
-         mapped_bytes(image, image->symbols.entries, symbol_bytes);
+  if (image->symbols.count == 0 ||
+      multiply_overflow(image->symbols.count, sizeof(ElfW(Sym)), &symbol_bytes) ||
+      !mapped_bytes(image, image->symbols.entries, symbol_bytes))
+    return false;
+  if (image->symbols.count > size_t{1024} * 1024)
+    return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA);
+  return true;
 }
 
 // A name ends inside the table exactly when it starts before the table's last NUL.
@@ -385,7 +422,8 @@ void walk_definitions(ImageState* image, Visit visit) {
   const auto& symbols = image->symbols;
   const auto* def = symbols.definitions;
   for (size_t i = 0; i < symbols.definition_count; ++i) {
-    visit(*def, *version_pointer<ElfW(Verdaux)>(image, def, def->vd_aux));
+    if ((def->vd_flags & VER_FLG_BASE) == 0)
+      visit(*def, *version_pointer<ElfW(Verdaux)>(image, def, def->vd_aux));
     if (i + 1 != symbols.definition_count)
       def = version_pointer<ElfW(Verdef)>(image, def, def->vd_next);
   }
@@ -678,30 +716,39 @@ constexpr size_t kMaxNeedRecords = 0x7ffe;
 bool version_record_count(ImageState* image, size_t* count) {
   const auto& symbols = image->symbols;
   size_t needs = 0;
+  bool need_limit_exceeded = false;
   const auto* need = symbols.needs;
   for (size_t i = 0; i < symbols.need_count; ++i) {
-    if (!need || !mapped_bytes(image, need, sizeof(*need))) return false;
-    needs += need->vn_cnt;
-    if (needs > kMaxNeedRecords) return false;
+    if (!need || !mapped_bytes(image, need, sizeof(*need)) || !need->vn_cnt) return false;
+    if (need->vn_cnt > kMaxNeedRecords - needs)
+      need_limit_exceeded = true;
+    else
+      needs += need->vn_cnt;
     if (i + 1 != symbols.need_count) {
       if (need->vn_next < sizeof(*need)) return false;
       need = version_pointer<ElfW(Verneed)>(image, need, need->vn_next);
     }
   }
-  // Each Verdef is read with one Verdaux, so the Verdef side takes two records an entry whatever
-  // vd_cnt says (definition_count is at most 65535). Walked once here as well, so a chain that
-  // leaves the mapped bytes, or reads zeros, is refused before anything is allocated.
+  // Each non-BASE Verdef is read with one Verdaux; BASE entries are skipped just like Bionic.
+  size_t def_records = 0;
   const auto* def = symbols.definitions;
   for (size_t i = 0; i < symbols.definition_count; ++i) {
-    if (!def || !mapped_bytes(image, def, sizeof(*def)) || !def->vd_cnt) return false;
+    if (!def || !mapped_bytes(image, def, sizeof(*def))) return false;
+    if ((def->vd_flags & VER_FLG_BASE) != 0) {
+      ++def_records;
+    } else {
+      if (!def->vd_cnt) return false;
+      def_records += 2;
+    }
     if (i + 1 != symbols.definition_count) {
       if (def->vd_next < sizeof(*def)) return false;
       def = version_pointer<ElfW(Verdef)>(image, def, def->vd_next);
     }
   }
+  if (need_limit_exceeded) return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA);
   // Every Verneed has at least one Vernaux (validate_versions), so the entry count is bounded too.
   if (symbols.need_count > needs) return false;
-  const size_t total = symbols.need_count + needs + 2 * symbols.definition_count;
+  const size_t total = symbols.need_count + needs + def_records;
   if (total > file_backed_readable_bytes(image) / sizeof(ElfW(Verdaux))) return false;
   *count = total;
   return true;
@@ -727,29 +774,33 @@ class VersionNames {
     return true;
   }
 
-  bool bounded(const DynamicSymbols& symbols) {
+  enum class NameBound { kOk, kInvalid, kTooLong };
+
+  NameBound bounded(const DynamicSymbols& symbols) {
     qsort(offsets_, count_, sizeof(size_t), [](const void* left, const void* right) {
       const auto a = *static_cast<const size_t*>(left);
       const auto b = *static_cast<const size_t*>(right);
       return a < b ? -1 : a > b ? 1 : 0;
     });
+    if (count_ != 0 && offsets_[count_ - 1] >= symbols.string_terminated)
+      return NameBound::kInvalid;
     // The first NUL at or past the previous offset; offsets before it end there.
     size_t nul = 0;
     bool have_nul = false;
     for (size_t i = 0; i < count_; ++i) {
       const size_t offset = offsets_[i];
-      if (offset >= symbols.string_terminated) return false;
+      if (offset >= symbols.string_terminated) return NameBound::kInvalid;
       if (!have_nul || nul < offset) {
         const size_t room = symbols.string_terminated - offset;
         const size_t window = room < kMaxVersionName + 1 ? room : kMaxVersionName + 1;
         const void* end = memchr(symbols.strings + offset, 0, window);
-        if (!end) return false;
+        if (!end) return NameBound::kTooLong;
         nul = static_cast<size_t>(static_cast<const char*>(end) - symbols.strings);
         have_nul = true;
       }
-      if (nul - offset > kMaxVersionName) return false;
+      if (nul - offset > kMaxVersionName) return NameBound::kTooLong;
     }
-    return true;
+    return NameBound::kOk;
   }
 
  private:
@@ -808,15 +859,16 @@ bool validate_versions(ImageState* image) {
   }
   const auto* def = symbols.definitions;
   for (size_t i = 0; i < symbols.definition_count; ++i) {
-    if (def->vd_version != 1 || !def->vd_cnt || def->vd_aux < sizeof(*def) ||
-        !records.add(def, sizeof(*def), kVerdef))
-      return false;
-    // Only the first Verdaux is read: it names the version. One that promises more points on to
-    // them; the last one ends the chain.
-    const auto* aux = version_pointer<ElfW(Verdaux)>(image, def, def->vd_aux);
-    if (!aux || !names.add(aux->vda_name) || !records.add(aux, sizeof(*aux), kVerdaux) ||
-        (def->vd_cnt == 1 ? aux->vda_next != 0 : aux->vda_next < sizeof(*aux)))
-      return false;
+    if (def->vd_version != 1 || !records.add(def, sizeof(*def), kVerdef)) return false;
+    if ((def->vd_flags & VER_FLG_BASE) == 0) {
+      if (!def->vd_cnt || def->vd_aux < sizeof(*def)) return false;
+      // Only the first Verdaux is read: it names the version. One that promises more points on to
+      // them; the last one ends the chain.
+      const auto* aux = version_pointer<ElfW(Verdaux)>(image, def, def->vd_aux);
+      if (!aux || !names.add(aux->vda_name) || !records.add(aux, sizeof(*aux), kVerdaux) ||
+          (def->vd_cnt == 1 ? aux->vda_next != 0 : aux->vda_next < sizeof(*aux)))
+        return false;
+    }
     if (i + 1 != symbols.definition_count)
       def = version_pointer<ElfW(Verdef)>(image, def, def->vd_next);
     else if (def->vd_next != 0)
@@ -834,8 +886,16 @@ bool validate_versions(ImageState* image) {
     case VersionLayout::kOverlapping:
       return false;
   }
-  if (!names.bounded(symbols)) return false;
-  if (!version_indexes_unique(image, record_count)) return false;
+  switch (names.bounded(symbols)) {
+    case VersionNames::NameBound::kOk:
+      break;
+    case VersionNames::NameBound::kTooLong:
+      return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA);
+    case VersionNames::NameBound::kInvalid:
+      return false;
+  }
+  if (!version_indexes_unique(image, record_count))
+    return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA);
   if (!index_versions(image)) return fail(YUKILINKER_C_NO_MEMORY, YUKILINKER_C_METADATA);
   for (size_t i = 0; i < symbols.count; ++i) {
     if (!symbol_name_valid(symbols, symbols.entries[i])) return false;

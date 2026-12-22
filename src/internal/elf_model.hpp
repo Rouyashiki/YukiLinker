@@ -98,6 +98,13 @@ struct DynamicParse {
   const uint32_t* gnu_hash = nullptr;
   size_t init_array_bytes = 0;
   size_t fini_array_bytes = 0;
+  ElfW(Addr) init_array_vaddr = 0;
+  ElfW(Addr) fini_array_vaddr = 0;
+  ElfW(Addr) packed_vaddr = 0;
+  ElfW(Addr) memtag_globals_vaddr = 0;
+  bool has_init_array = false;
+  bool has_fini_array = false;
+  bool has_packed = false;
   bool terminated = false;
 };
 
@@ -132,6 +139,8 @@ struct Lifecycle {
   bool process_exit_registered = false;
   bool hwasan_globals = false;
   bool hwasan_registered = false;
+  uintptr_t hwasan_note_vaddr = 0;
+  size_t hwasan_note_size = 0;
   const uint8_t* memtag_globals = nullptr;
   size_t memtag_globals_bytes = 0;
   bool memtag_stack = false;

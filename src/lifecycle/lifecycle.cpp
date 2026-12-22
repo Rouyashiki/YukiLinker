@@ -337,7 +337,16 @@ bool lifecycle_array_valid(ImageState* image, const LifecycleFunction* array, si
     deferred = set.deferred[i].offset - first < bytes;
   for (size_t i = 0; i < count; ++i) {
     if (deferred && deferred_slot(set, first + (i * sizeof(LifecycleFunction)))) continue;
-    if (!lifecycle_entry_valid(image, array[i])) return false;
+    if (!lifecycle_entry_valid(image, array[i])) {
+      uintptr_t address = reinterpret_cast<uintptr_t>(array[i]);
+#if defined(__arm__)
+      address &= ~uintptr_t{1};
+#endif
+      const void* target = reinterpret_cast<const void*>(address);
+      if (address >= system_page_size() && !address_space_contains(image->memory, target, 1))
+        return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_INITIALIZATION);
+      return fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_INITIALIZATION);
+    }
   }
   return true;
 }

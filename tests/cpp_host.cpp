@@ -2072,6 +2072,684 @@ void exercise_memtag(yukilinker::Runtime& runtime, const char* directory, const 
 }
 #endif
 
+#if !defined(YUKILINKER_TEST_CFI)
+void exercise_bionic_elf_quirks(yukilinker::Runtime& runtime, const char* directory,
+                                const char* path) {
+  const int source = open(path, O_RDONLY | O_CLOEXEC);
+  struct stat status{};
+  assert(source >= 0 && fstat(source, &status) == 0 && status.st_size > 0);
+  const size_t bytes = static_cast<size_t>(status.st_size);
+  void* base_copy = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, source, 0);
+  assert(base_copy != MAP_FAILED && close(source) == 0);
+
+  const auto run_mutated = [&](const char* tag, auto mutate, auto verify) {
+    void* copy = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(copy != MAP_FAILED);
+    memcpy(copy, base_copy, bytes);
+    auto* ehdr = static_cast<ElfW(Ehdr)*>(copy);
+    auto* phdrs = reinterpret_cast<ElfW(Phdr)*>(static_cast<uint8_t*>(copy) + ehdr->e_phoff);
+    mutate(static_cast<uint8_t*>(copy), ehdr, phdrs);
+    const int fd = fixture_fd(directory, tag);
+    assert(fd >= 0 && write(fd, copy, bytes) == static_cast<ssize_t>(bytes));
+    verify(fd, static_cast<uint8_t*>(copy), ehdr, phdrs);
+    assert(close(fd) == 0 && munmap(copy, bytes) == 0);
+  };
+
+  const auto find_note = [](ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs, size_t min_bytes) {
+    for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdrs[i].p_type == PT_NOTE && phdrs[i].p_filesz >= min_bytes) return &phdrs[i];
+    }
+    return static_cast<ElfW(Phdr)*>(nullptr);
+  };
+
+  const auto vaddr_to_offset = [](const ElfW(Ehdr) * ehdr, const ElfW(Phdr) * phdrs,
+                                  ElfW(Addr) vaddr) -> size_t {
+    for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+      const auto& ph = phdrs[i];
+      if (ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr - ph.p_vaddr < ph.p_filesz)
+        return static_cast<size_t>(ph.p_offset + (vaddr - ph.p_vaddr));
+    }
+    return SIZE_MAX;
+  };
+
+  const auto verify_loads_ok = [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+    auto loaded = runtime.open_fd(fd);
+    if (!loaded)
+      fprintf(stderr, "quirk load failed: code=%u stage=%u sym=%s\n",
+              loaded.error.native.detail.code, loaded.error.native.detail.stage,
+              loaded.error.native.detail.symbol);
+    assert(loaded && loaded.value.symbol<int (*)()>("module_answer").value() == 42);
+    assert(loaded.value.close().private_mapping_unmapped());
+  };
+
+  const auto write_note = [](uint8_t* dst, uint32_t namesz, uint32_t descsz, uint32_t type,
+                             const void* name, const void* desc) -> size_t {
+    uint32_t hdr[3] = {namesz, descsz, type};
+    memcpy(dst, hdr, sizeof(hdr));
+    const size_t name_pad = (static_cast<size_t>(namesz) + 3) & ~size_t{3};
+    const size_t desc_pad = (static_cast<size_t>(descsz) + 3) & ~size_t{3};
+    memset(dst + 12, 0, name_pad + desc_pad);
+    if (name && namesz) memcpy(dst + 12, name, namesz);
+    if (desc && descsz) memcpy(dst + 12 + name_pad, desc, descsz);
+    return 12 + name_pad + desc_pad;
+  };
+
+  const auto find_dyn_tag = [&](const uint8_t* raw, const ElfW(Ehdr) * ehdr,
+                                const ElfW(Phdr) * phdrs, ElfW(Sxword) tag) -> ElfW(Dyn) * {
+    for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdrs[i].p_type != PT_DYNAMIC) continue;
+      auto* dyns = reinterpret_cast<ElfW(Dyn)*>(const_cast<uint8_t*>(raw) + phdrs[i].p_offset);
+      const size_t count = phdrs[i].p_filesz / sizeof(ElfW(Dyn));
+      for (size_t j = 0; j < count && dyns[j].d_tag != DT_NULL; ++j)
+        if (dyns[j].d_tag == tag) return &dyns[j];
+    }
+    return nullptr;
+  };
+
+  const auto reserve_dyn_slot = [](uint8_t* raw, const ElfW(Ehdr) * ehdr,
+                                   const ElfW(Phdr) * phdrs) -> ElfW(Dyn) * {
+    for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdrs[i].p_type != PT_DYNAMIC) continue;
+      auto* dyns = reinterpret_cast<ElfW(Dyn)*>(raw + phdrs[i].p_offset);
+      const size_t cap = phdrs[i].p_filesz / sizeof(ElfW(Dyn));
+      size_t null_idx = 0;
+      while (null_idx < cap && dyns[null_idx].d_tag != DT_NULL) {
+        if (dyns[null_idx].d_tag == DT_FLAGS || dyns[null_idx].d_tag == DT_FLAGS_1 ||
+            dyns[null_idx].d_tag == 0x6ffffff9 /* DT_RELACOUNT */ ||
+            dyns[null_idx].d_tag == 0x6ffffffa /* DT_RELCOUNT */)
+          return &dyns[null_idx];
+        ++null_idx;
+      }
+      if (null_idx + 1 < cap) {
+        dyns[null_idx + 1].d_tag = DT_NULL;
+        dyns[null_idx + 1].d_un.d_val = 0;
+        return &dyns[null_idx];
+      }
+    }
+    return nullptr;
+  };
+
+  // 1a. Simulate llvm-strip -R .note.android.ident: 20 zero bytes (20 % 12 == 8, same
+  //     framing desync as 152 % 12 == 8) followed by a valid 24-byte NT_GNU_BUILD_ID note.
+  run_mutated(
+      "quirk-note-strip20",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 44);
+        assert(note);
+        memset(raw + note->p_offset, 0, note->p_filesz);
+        const uint8_t build_id[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const size_t written = write_note(raw + note->p_offset + 20, 4, 8, 3, "GNU", build_id);
+        assert(20 + written <= note->p_filesz);
+      },
+      verify_loads_ok);
+
+  // 1b. Exact 152-byte zeroed .note.android.ident + 36-byte .note.gnu.build-id when room allows.
+  {
+    auto* base_ehdr = static_cast<ElfW(Ehdr)*>(base_copy);
+    auto* base_phdrs =
+        reinterpret_cast<ElfW(Phdr)*>(static_cast<uint8_t*>(base_copy) + base_ehdr->e_phoff);
+    if (find_note(base_ehdr, base_phdrs, 188) != nullptr) {
+      run_mutated(
+          "quirk-note-strip152",
+          [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+            auto* note = find_note(ehdr, phdrs, 188);
+            assert(note);
+            memset(raw + note->p_offset, 0, note->p_filesz);
+            const uint8_t build_id[20]{};
+            const size_t written =
+                write_note(raw + note->p_offset + 152, 4, 20, 3, "GNU", build_id);
+            assert(152 + written == 188);
+          },
+          verify_loads_ok);
+    }
+  }
+
+  // 2. Truncated, oversized-desc, unmapped, and non-NUL type==3 PT_NOTE segments.
+  run_mutated(
+      "quirk-note-trunc",
+      [&](uint8_t*, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 12);
+        assert(note);
+        note->p_filesz = 6;
+        note->p_memsz = 6;
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-note-oob-desc",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 16);
+        assert(note);
+        const uint32_t bad[3] = {4, 0x1000, 3};
+        memcpy(raw + note->p_offset, bad, sizeof(bad));
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-note-unmapped",
+      [&](uint8_t*, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 1);
+        assert(note);
+        ElfW(Addr) high = 0;
+        for (size_t i = 0; i < ehdr->e_phnum; ++i)
+          if (phdrs[i].p_type == PT_LOAD)
+            high = std::max(high, phdrs[i].p_vaddr + phdrs[i].p_memsz);
+        note->p_vaddr = high + 0x10000;
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-note-non-nul-type3",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 20);
+        assert(note);
+        memset(raw + note->p_offset, 0, note->p_filesz);
+        const uint32_t desc = 0x12345678U;
+        const size_t written = write_note(raw + note->p_offset, 4, 4, 3, "GNU!", &desc);
+        assert(written <= note->p_filesz);
+      },
+      verify_loads_ok);
+
+  // 3. Valid empty NT_LLVM_HWASAN_GLOBALS (even after a broken preceding PT_NOTE) and corrupt note.
+  run_mutated(
+      "quirk-hwasan-valid-empty",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+          if (phdrs[i].p_type == PT_GNU_STACK && !(phdrs[i].p_flags & PF_X)) {
+            phdrs[i].p_type = PT_NOTE;
+            phdrs[i].p_flags = PF_R;
+            phdrs[i].p_vaddr = 0xdead0000U;
+            phdrs[i].p_filesz = 16;
+            phdrs[i].p_memsz = 16;
+            phdrs[i].p_align = 4;
+            break;
+          }
+        }
+        auto* note = find_note(ehdr, phdrs, 28);
+        assert(note);
+        memset(raw + note->p_offset, 0, note->p_filesz);
+        const int32_t bounds[2] = {0, 0};
+        const size_t written = write_note(raw + note->p_offset, 5, 8, 3, "LLVM", bounds);
+        assert(written == 28 && written <= note->p_filesz);
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        auto res = runtime.open_fd(fd);
+#if __has_feature(hwaddress_sanitizer)
+        assert(res && res.value.symbol<int (*)()>("module_answer").value() == 42);
+        assert(res.value.close().private_mapping_unmapped());
+#else
+        assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA &&
+               strcmp(res.error.native.detail.symbol,
+                      "HWASan globals require instrumented loader") == 0);
+#endif
+      });
+  run_mutated(
+      "quirk-hwasan-corrupt",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 24);
+        assert(note);
+        memset(raw + note->p_offset, 0, note->p_filesz);
+        const uint32_t bad_desc = 0;
+        const size_t written = write_note(raw + note->p_offset, 5, 4, 3, "LLVM", &bad_desc);
+        assert(written <= note->p_filesz);
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 4. PT_GNU_PROPERTY: zeroed (stripped), unsorted pr_type, and unsupported feature bits.
+  run_mutated(
+      "quirk-gnu-prop-zero",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        auto* note = find_note(ehdr, phdrs, 40);
+        assert(note);
+        const size_t bump =
+            (sizeof(ElfW(Addr)) - (note->p_offset % sizeof(ElfW(Addr)))) % sizeof(ElfW(Addr));
+        assert(note->p_filesz >= bump + 32);
+        note->p_type = 0x6474e553;  // PT_GNU_PROPERTY
+        note->p_flags = PF_R;
+        note->p_offset += bump;
+        note->p_vaddr += bump;
+        note->p_paddr = note->p_vaddr;
+        note->p_filesz = 32;
+        note->p_memsz = 32;
+        note->p_align = sizeof(ElfW(Addr));
+        memset(raw + note->p_offset, 0, 32);
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-gnu-prop-unsorted",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        constexpr size_t kAlign = sizeof(ElfW(Addr));
+        constexpr size_t kPropSize = 8 + ((4 + kAlign - 1) & ~(kAlign - 1));
+        constexpr size_t kDescSize = 8 + kPropSize;
+        constexpr size_t kTotal = 16 + kDescSize;
+        auto* note = find_note(ehdr, phdrs, kTotal + kAlign);
+        assert(note);
+        const size_t bump = (kAlign - (note->p_offset % kAlign)) % kAlign;
+        assert(note->p_filesz >= bump + kTotal);
+        note->p_type = 0x6474e553;  // PT_GNU_PROPERTY
+        note->p_flags = PF_R;
+        note->p_offset += bump;
+        note->p_vaddr += bump;
+        note->p_paddr = note->p_vaddr;
+        note->p_filesz = kTotal;
+        note->p_memsz = kTotal;
+        note->p_align = kAlign;
+        uint8_t* out = raw + note->p_offset;
+        memset(out, 0, kTotal);
+        const uint32_t hdr[3] = {4, static_cast<uint32_t>(kDescSize), 5};
+        memcpy(out, hdr, 12);
+        memcpy(out + 12, "GNU", 4);
+#if defined(__aarch64__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 2;  // PAC (fixture lacks BTI landing pads)
+#elif defined(__arm__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 0;
+#elif defined(__riscv) && __riscv_xlen == 64
+        const uint32_t feature_type = 0xc0000000U;
+        const uint32_t feature_val = 0;
+#else
+        const uint32_t feature_type = GNU_PROPERTY_X86_FEATURE_1_AND;
+        const uint32_t feature_val = GNU_PROPERTY_X86_FEATURE_1_IBT;
+#endif
+        const uint32_t first_prop[2] = {feature_type + 1, 0};
+        memcpy(out + 16, first_prop, sizeof(first_prop));
+        const uint32_t second_prop[3] = {feature_type, 4, feature_val};
+        memcpy(out + 24, second_prop, sizeof(second_prop));
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-gnu-prop-trailing-zero",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        constexpr size_t kAlign = sizeof(ElfW(Addr));
+        constexpr size_t kDescSize = 8 + ((4 + kAlign - 1) & ~(kAlign - 1));
+        constexpr size_t kTotal = 16 + kDescSize;
+        constexpr size_t kSegSize = kTotal + 16;
+        auto* note = find_note(ehdr, phdrs, kSegSize + kAlign);
+        assert(note);
+        const size_t bump = (kAlign - (note->p_offset % kAlign)) % kAlign;
+        assert(note->p_filesz >= bump + kSegSize);
+        note->p_type = 0x6474e553;  // PT_GNU_PROPERTY
+        note->p_flags = PF_R;
+        note->p_offset += bump;
+        note->p_vaddr += bump;
+        note->p_paddr = note->p_vaddr;
+        note->p_filesz = kSegSize;
+        note->p_memsz = kSegSize;
+        note->p_align = kAlign;
+        uint8_t* out = raw + note->p_offset;
+        memset(out, 0, kSegSize);
+        const uint32_t hdr[3] = {4, static_cast<uint32_t>(kDescSize), 5};
+        memcpy(out, hdr, 12);
+        memcpy(out + 12, "GNU", 4);
+#if defined(__aarch64__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 2;  // PAC (fixture lacks BTI landing pads)
+#elif defined(__arm__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 0;
+#elif defined(__riscv) && __riscv_xlen == 64
+        const uint32_t feature_type = 0xc0000000U;
+        const uint32_t feature_val = 0;
+#else
+        const uint32_t feature_type = GNU_PROPERTY_X86_FEATURE_1_AND;
+        const uint32_t feature_val = GNU_PROPERTY_X86_FEATURE_1_IBT;
+#endif
+        const uint32_t prop[3] = {feature_type, 4, feature_val};
+        memcpy(out + 16, prop, sizeof(prop));
+      },
+      verify_loads_ok);
+  run_mutated(
+      "quirk-gnu-prop-unsupported",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        constexpr size_t kAlign = sizeof(ElfW(Addr));
+        constexpr size_t kDescSize = 8 + ((4 + kAlign - 1) & ~(kAlign - 1));
+        constexpr size_t kTotal = 16 + kDescSize;
+        auto* note = find_note(ehdr, phdrs, kTotal + kAlign);
+        assert(note);
+        const size_t bump = (kAlign - (note->p_offset % kAlign)) % kAlign;
+        assert(note->p_filesz >= bump + kTotal);
+        note->p_type = 0x6474e553;  // PT_GNU_PROPERTY
+        note->p_flags = PF_R;
+        note->p_offset += bump;
+        note->p_vaddr += bump;
+        note->p_paddr = note->p_vaddr;
+        note->p_filesz = kTotal;
+        note->p_memsz = kTotal;
+        note->p_align = kAlign;
+        uint8_t* out = raw + note->p_offset;
+        memset(out, 0, kTotal);
+        const uint32_t hdr[3] = {4, static_cast<uint32_t>(kDescSize), 5};
+        memcpy(out, hdr, 12);
+        memcpy(out + 12, "GNU", 4);
+#if defined(__aarch64__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 4;  // GCS
+#elif defined(__arm__)
+        const uint32_t feature_type = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
+        const uint32_t feature_val = 1;
+#elif defined(__riscv) && __riscv_xlen == 64
+        const uint32_t feature_type = 0xc0000000U;
+        const uint32_t feature_val = 1;
+#else
+        const uint32_t feature_type = GNU_PROPERTY_X86_FEATURE_1_AND;
+        const uint32_t feature_val = 4;
+#endif
+        const uint32_t prop[3] = {feature_type, 4, feature_val};
+        memcpy(out + 16, prop, sizeof(prop));
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+               res.error.native.detail.stage == YUKILINKER_C_PROTECTION);
+      });
+
+  // 5a. Zero-length DT_INIT_ARRAY pointing at the exact end of a readable PT_LOAD.
+  run_mutated(
+      "quirk-empty-init-array-end",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        ElfW(Addr) ro_end = 0;
+        for (size_t i = 0; i < ehdr->e_phnum; ++i) {
+          if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & (PF_R | PF_W)) == PF_R) {
+            ro_end = phdrs[i].p_vaddr + phdrs[i].p_memsz;
+            break;
+          }
+        }
+        assert(ro_end != 0);
+        auto* init_arr = find_dyn_tag(raw, ehdr, phdrs, DT_INIT_ARRAY);
+        auto* init_sz = find_dyn_tag(raw, ehdr, phdrs, DT_INIT_ARRAYSZ);
+        if (!init_arr) init_arr = reserve_dyn_slot(raw, ehdr, phdrs);
+        assert(init_arr);
+        init_arr->d_tag = DT_INIT_ARRAY;
+        init_arr->d_un.d_ptr = ro_end;
+        if (!init_sz) init_sz = reserve_dyn_slot(raw, ehdr, phdrs);
+        assert(init_sz);
+        init_sz->d_tag = DT_INIT_ARRAYSZ;
+        init_sz->d_un.d_val = 0;
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        auto loaded = runtime.open_fd(fd);
+        assert(loaded && loaded.value.symbol<int (*)()>("module_answer").value() == 0);
+        assert(loaded.value.close().private_mapping_unmapped());
+      });
+
+  // 5b. Execute-only PT_LOAD (PF_X without PF_R) with DT_INIT pointing to module_answer.
+#if defined(__aarch64__)
+  {
+    auto* base_ehdr = static_cast<ElfW(Ehdr)*>(base_copy);
+    auto* base_phdrs =
+        reinterpret_cast<ElfW(Phdr)*>(static_cast<uint8_t*>(base_copy) + base_ehdr->e_phoff);
+    const auto* sym_dyn =
+        find_dyn_tag(static_cast<uint8_t*>(base_copy), base_ehdr, base_phdrs, DT_SYMTAB);
+    const auto* str_dyn =
+        find_dyn_tag(static_cast<uint8_t*>(base_copy), base_ehdr, base_phdrs, DT_STRTAB);
+    const auto* gnu_dyn =
+        find_dyn_tag(static_cast<uint8_t*>(base_copy), base_ehdr, base_phdrs, DT_GNU_HASH);
+    assert(sym_dyn && str_dyn && gnu_dyn);
+    const size_t sym_off = vaddr_to_offset(base_ehdr, base_phdrs, sym_dyn->d_un.d_ptr);
+    const size_t str_off = vaddr_to_offset(base_ehdr, base_phdrs, str_dyn->d_un.d_ptr);
+    const size_t gnu_off = vaddr_to_offset(base_ehdr, base_phdrs, gnu_dyn->d_un.d_ptr);
+    assert(sym_off != SIZE_MAX && str_off != SIZE_MAX && gnu_off != SIZE_MAX);
+    const auto* syms =
+        reinterpret_cast<const ElfW(Sym)*>(static_cast<uint8_t*>(base_copy) + sym_off);
+    const auto* strs = reinterpret_cast<const char*>(static_cast<uint8_t*>(base_copy) + str_off);
+    const auto* ghash =
+        reinterpret_cast<const uint32_t*>(static_cast<uint8_t*>(base_copy) + gnu_off);
+    const uint32_t nbuckets = ghash[0];
+    const uint32_t symoffset = ghash[1];
+    const uint32_t maskwords = ghash[2];
+    const auto* buckets = reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const ElfW(Addr)*>(ghash + 4) + maskwords);
+    const uint32_t* chains = buckets + nbuckets;
+    uint32_t max_b = 0;
+    for (uint32_t i = 0; i < nbuckets; ++i) max_b = std::max(max_b, buckets[i]);
+    size_t sym_count = symoffset;
+    if (max_b >= symoffset) {
+      for (size_t idx = max_b;; ++idx) {
+        if (chains[idx - symoffset] & 1U) {
+          sym_count = idx + 1;
+          break;
+        }
+      }
+    }
+    ElfW(Addr) answer_vaddr = 0;
+    for (size_t i = 0; i < sym_count; ++i) {
+      if (syms[i].st_shndx != SHN_UNDEF && strcmp(strs + syms[i].st_name, "module_answer") == 0) {
+        answer_vaddr = syms[i].st_value;
+        break;
+      }
+    }
+    assert(answer_vaddr != 0);
+    size_t exec_idx = SIZE_MAX;
+    for (size_t i = 0; i < base_ehdr->e_phnum; ++i) {
+      const auto& ph = base_phdrs[i];
+      if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && answer_vaddr >= ph.p_vaddr &&
+          answer_vaddr - ph.p_vaddr < ph.p_memsz) {
+        exec_idx = i;
+        break;
+      }
+    }
+    if (exec_idx != SIZE_MAX) {
+      const auto& exec_ph = base_phdrs[exec_idx];
+      bool shared_meta = (base_ehdr->e_phoff >= exec_ph.p_offset &&
+                          base_ehdr->e_phoff < exec_ph.p_offset + exec_ph.p_filesz);
+      for (size_t i = 0; i < base_ehdr->e_phnum && !shared_meta; ++i) {
+        const auto& ph = base_phdrs[i];
+        if ((ph.p_type == PT_DYNAMIC || ph.p_type == PT_NOTE || ph.p_type == PT_TLS) &&
+            ph.p_memsz && ph.p_vaddr >= exec_ph.p_vaddr &&
+            ph.p_vaddr - exec_ph.p_vaddr < exec_ph.p_memsz)
+          shared_meta = true;
+      }
+      if (!shared_meta) {
+        run_mutated(
+            "quirk-xo-dt-init",
+            [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+              phdrs[exec_idx].p_flags &= ~static_cast<ElfW(Word)>(PF_R);
+              auto* init_tag = find_dyn_tag(raw, ehdr, phdrs, DT_INIT);
+              if (!init_tag) init_tag = reserve_dyn_slot(raw, ehdr, phdrs);
+              assert(init_tag);
+              init_tag->d_tag = DT_INIT;
+              init_tag->d_un.d_ptr = answer_vaddr;
+            },
+            [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+              auto loaded = runtime.open_fd(fd);
+              if (loaded) {
+                assert(loaded.value.symbol<int (*)()>("module_answer").value() == 42);
+                assert(loaded.value.close().private_mapping_unmapped());
+              } else {
+                assert(loaded.error.code() == yukilinker::Code::PermissionDenied);
+              }
+            });
+      }
+    }
+  }
+#endif
+
+  // 5c. DT_GNU_HASH: empty buckets with symoffset=0 (safe) vs corrupt small bucket (InvalidElf).
+  {
+    auto* base_ehdr = static_cast<ElfW(Ehdr)*>(base_copy);
+    auto* base_phdrs =
+        reinterpret_cast<ElfW(Phdr)*>(static_cast<uint8_t*>(base_copy) + base_ehdr->e_phoff);
+    const auto* gnu_dyn =
+        find_dyn_tag(static_cast<uint8_t*>(base_copy), base_ehdr, base_phdrs, DT_GNU_HASH);
+    const auto* sysv_dyn =
+        find_dyn_tag(static_cast<uint8_t*>(base_copy), base_ehdr, base_phdrs, DT_HASH);
+    if (gnu_dyn && !sysv_dyn) {
+      // symoffset=0 with all-empty buckets must return symbol count 1 without reading past buckets,
+      // failing later at RELOCATIONS because the fixture relocates symbols >= 1.
+      run_mutated(
+          "quirk-gnu-hash-empty-zero",
+          [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+            const auto* dyn = find_dyn_tag(raw, ehdr, phdrs, DT_GNU_HASH);
+            const size_t off = vaddr_to_offset(ehdr, phdrs, dyn->d_un.d_ptr);
+            assert(off != SIZE_MAX);
+            auto* ghash = reinterpret_cast<uint32_t*>(raw + off);
+            const uint32_t nbuckets = ghash[0];
+            const uint32_t maskwords = ghash[2];
+            ghash[1] = 0;  // symoffset = 0
+            auto* buckets =
+                reinterpret_cast<uint32_t*>(reinterpret_cast<ElfW(Addr)*>(ghash + 4) + maskwords);
+            memset(buckets, 0, nbuckets * sizeof(uint32_t));
+          },
+          [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+            const auto res = runtime.open_fd(fd);
+            assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+                   res.error.native.detail.stage == YUKILINKER_C_RELOCATIONS);
+          });
+      run_mutated(
+          "quirk-gnu-hash-empty",
+          [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+            const auto* dyn = find_dyn_tag(raw, ehdr, phdrs, DT_GNU_HASH);
+            const size_t off = vaddr_to_offset(ehdr, phdrs, dyn->d_un.d_ptr);
+            assert(off != SIZE_MAX);
+            auto* ghash = reinterpret_cast<uint32_t*>(raw + off);
+            const uint32_t nbuckets = ghash[0];
+            const uint32_t maskwords = ghash[2];
+            auto* buckets =
+                reinterpret_cast<uint32_t*>(reinterpret_cast<ElfW(Addr)*>(ghash + 4) + maskwords);
+            memset(buckets, 0, nbuckets * sizeof(uint32_t));
+          },
+          [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+            auto loaded = runtime.open_fd(fd);
+            assert(loaded);
+            const auto missing = loaded.value.symbol<int (*)()>("module_answer");
+            assert(!missing && missing.error.code() == yukilinker::Code::SymbolMissing);
+            assert(loaded.value.close().private_mapping_unmapped());
+          });
+    }
+    if (gnu_dyn) {
+      run_mutated(
+          "quirk-gnu-hash-bad-bucket",
+          [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+            const auto* dyn = find_dyn_tag(raw, ehdr, phdrs, DT_GNU_HASH);
+            const size_t off = vaddr_to_offset(ehdr, phdrs, dyn->d_un.d_ptr);
+            assert(off != SIZE_MAX);
+            auto* ghash = reinterpret_cast<uint32_t*>(raw + off);
+            assert(ghash[0] > 0);
+            if (ghash[1] < 2) ghash[1] = 2;
+            const uint32_t maskwords = ghash[2];
+            auto* buckets =
+                reinterpret_cast<uint32_t*>(reinterpret_cast<ElfW(Addr)*>(ghash + 4) + maskwords);
+            buckets[0] = 1;  // 0 < bucket < symoffset
+          },
+          [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+            const auto res = runtime.open_fd(fd);
+            assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+                   res.error.native.detail.stage == YUKILINKER_C_METADATA);
+          });
+    }
+  }
+
+  // 5d. Duplicate version index across DT_VERDEF and DT_VERNEED returns Unsupported.
+  run_mutated(
+      "quirk-dup-version-index",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        const auto* vd_dyn = find_dyn_tag(raw, ehdr, phdrs, DT_VERDEF);
+        const auto* vd_num = find_dyn_tag(raw, ehdr, phdrs, DT_VERDEFNUM);
+        const auto* vn_dyn = find_dyn_tag(raw, ehdr, phdrs, DT_VERNEED);
+        const auto* vn_num = find_dyn_tag(raw, ehdr, phdrs, DT_VERNEEDNUM);
+        assert(vd_dyn && vd_num && vn_dyn && vn_num);
+        const size_t vd_off = vaddr_to_offset(ehdr, phdrs, vd_dyn->d_un.d_ptr);
+        const size_t vn_off = vaddr_to_offset(ehdr, phdrs, vn_dyn->d_un.d_ptr);
+        assert(vd_off != SIZE_MAX && vn_off != SIZE_MAX);
+        uint16_t def_ndx = 0;
+        const auto* def = reinterpret_cast<const ElfW(Verdef)*>(raw + vd_off);
+        for (size_t i = 0; i < vd_num->d_un.d_val; ++i) {
+          if (!(def->vd_flags & VER_FLG_BASE) && (def->vd_ndx & 0x7fff) > 1) {
+            def_ndx = def->vd_ndx & 0x7fff;
+            break;
+          }
+          if (i + 1 != vd_num->d_un.d_val)
+            def = reinterpret_cast<const ElfW(Verdef)*>(reinterpret_cast<const uint8_t*>(def) +
+                                                        def->vd_next);
+        }
+        assert(def_ndx > 1 && vn_num->d_un.d_val > 0);
+        const auto* need = reinterpret_cast<const ElfW(Verneed)*>(raw + vn_off);
+        assert(need->vn_cnt > 0);
+        auto* aux = reinterpret_cast<ElfW(Vernaux)*>(raw + vn_off + need->vn_aux);
+        aux->vna_other = def_ndx;
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+               res.error.native.detail.stage == YUKILINKER_C_METADATA);
+      });
+
+  // 5e. VER_FLG_BASE entry with zero vd_cnt and vd_aux loads cleanly like Bionic.
+  run_mutated(
+      "quirk-verdef-base-no-aux",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        const auto* vd_dyn = find_dyn_tag(raw, ehdr, phdrs, DT_VERDEF);
+        const auto* vd_num = find_dyn_tag(raw, ehdr, phdrs, DT_VERDEFNUM);
+        assert(vd_dyn && vd_num);
+        const size_t vd_off = vaddr_to_offset(ehdr, phdrs, vd_dyn->d_un.d_ptr);
+        assert(vd_off != SIZE_MAX);
+        auto* def = reinterpret_cast<ElfW(Verdef)*>(raw + vd_off);
+        bool patched = false;
+        for (size_t i = 0; i < vd_num->d_un.d_val; ++i) {
+          if ((def->vd_flags & VER_FLG_BASE) != 0) {
+            def->vd_cnt = 0;
+            def->vd_aux = 0;
+            patched = true;
+            break;
+          }
+          if (i + 1 != vd_num->d_un.d_val)
+            def = reinterpret_cast<ElfW(Verdef)*>(reinterpret_cast<uint8_t*>(def) + def->vd_next);
+        }
+        assert(patched);
+      },
+      verify_loads_ok);
+
+  // 5f. DT_INIT_ARRAY low null-page pointer (InvalidElf) vs cross-DSO pointer (Unsupported).
+  const auto mutate_init_array_entry = [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs,
+                                           uintptr_t target) {
+    auto* note = find_note(ehdr, phdrs, 32);
+    assert(note);
+    memset(raw + note->p_offset, 0, note->p_filesz);
+    const size_t align_bump =
+        (sizeof(void*) - ((note->p_vaddr + 16) % sizeof(void*))) % sizeof(void*);
+    const size_t slot_off = 16 + align_bump;
+    assert(slot_off + sizeof(void*) <= note->p_filesz);
+    memcpy(raw + note->p_offset + slot_off, &target, sizeof(target));
+    auto* init_arr = find_dyn_tag(raw, ehdr, phdrs, DT_INIT_ARRAY);
+    auto* init_sz = find_dyn_tag(raw, ehdr, phdrs, DT_INIT_ARRAYSZ);
+    if (!init_arr) init_arr = reserve_dyn_slot(raw, ehdr, phdrs);
+    assert(init_arr);
+    init_arr->d_tag = DT_INIT_ARRAY;
+    init_arr->d_un.d_ptr = note->p_vaddr + slot_off;
+    if (!init_sz) init_sz = reserve_dyn_slot(raw, ehdr, phdrs);
+    assert(init_sz);
+    init_sz->d_tag = DT_INIT_ARRAYSZ;
+    init_sz->d_un.d_val = sizeof(void*);
+  };
+  run_mutated(
+      "quirk-init-array-low-addr",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        mutate_init_array_entry(raw, ehdr, phdrs, static_cast<uintptr_t>(0x40));
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::InvalidElf &&
+               res.error.native.detail.stage == YUKILINKER_C_INITIALIZATION);
+      });
+  run_mutated(
+      "quirk-init-array-cross-dso",
+      [&](uint8_t* raw, ElfW(Ehdr) * ehdr, ElfW(Phdr) * phdrs) {
+        mutate_init_array_entry(raw, ehdr, phdrs, reinterpret_cast<uintptr_t>(&puts));
+      },
+      [&](int fd, uint8_t*, ElfW(Ehdr)*, ElfW(Phdr)*) {
+        const auto res = runtime.open_fd(fd);
+        assert(!res && res.error.code() == yukilinker::Code::Unsupported &&
+               res.error.native.detail.stage == YUKILINKER_C_INITIALIZATION);
+      });
+
+  assert(munmap(base_copy, bytes) == 0);
+  puts("PASS Bionic-aligned ELF quirk validation");
+}
+#endif
+
 size_t page_size_4k(void*) { return 4096; }
 size_t page_size_32k(void*) { return 32768; }
 size_t page_size_bad_pow2(void*) { return 12288; }
@@ -2673,6 +3351,9 @@ extern "C" __attribute__((visibility("default"))) int yukilinker_test_run(const 
 #endif
   exercise_image_observer(runtime, path);
   exercise_relro_mapping(runtime, directory, path);
+#if !defined(YUKILINKER_TEST_CFI)
+  exercise_bionic_elf_quirks(runtime, directory, path);
+#endif
 #if defined(__aarch64__)
   exercise_memtag(runtime, directory, path);
 #endif

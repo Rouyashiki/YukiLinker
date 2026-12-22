@@ -1451,7 +1451,13 @@ bool release_riscv_tlsdesc_spills() {
 }
 #endif
 #else
-bool activate_tls(ImageState* image) { return image->tls.memory_bytes == 0; }
+bool activate_tls(ImageState* image) {
+  const TlsTemplate& tls = image->tls;
+  if (tls.memory_bytes == 0) return true;
+  if (tls.file_bytes > tls.memory_bytes || !is_power_of_two(tls.alignment == 0 ? 1 : tls.alignment))
+    return false;
+  return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_METADATA);
+}
 int module_thread_atexit(void (*)(void*), void*, void*) { return -1; }
 void deactivate_tls(ImageState*) {}
 void detach_image_tls_blocks(ImageState*) {}

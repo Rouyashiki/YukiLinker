@@ -34,7 +34,7 @@ bool metadata_target(ImageState* image, uintptr_t at, size_t bytes, uintptr_t de
   };
   for (size_t i = 0; i < image->memory.program_header_count; ++i) {
     const auto& ph = image->memory.program_headers[i];
-    if ((ph.p_type == PT_NOTE || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS) &&
+    if ((ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS) &&
         overlaps(at, bytes, ph.p_vaddr, ph.p_memsz))
       return true;
   }

@@ -292,6 +292,10 @@ mappings. Writable file-backed segments can clear their last file page through
 the writable mapping. Executable segments needing a writable zero-tail view are
 subject to host mapping permissions and policy. SELinux and executable-memory
 policy can cause refusal with the corresponding error detail.
+Optional `PT_NOTE` and `PT_GNU_PROPERTY` segments that are unmapped, truncated,
+or zeroed are tolerated like Bionic instead of failing with `INVALID_ELF`;
+valid unsupported feature bits and `PRIVATE` runtime limits return
+`UNSUPPORTED` so a host can fall back to `SYSTEM`.
 
 ## Instrumentation
 
