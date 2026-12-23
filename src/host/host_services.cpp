@@ -67,7 +67,8 @@ bool adopt_host_page_size(size_t requested, bool present) {
 
 void* host_dlopen(const char* name, int flags, const void* extension, const ImageState* requester) {
 #if defined(YUKILINKER_RUNTIME)
-  modules_note_system_call();
+  const bool may_execute = extension != nullptr || (flags & RTLD_NOLOAD) == 0;
+  modules_note_system_call(may_execute);
 #endif
   // The host may re-enter the runtime from here.
   CallbackGuard callback_scope(nullptr);
@@ -87,9 +88,14 @@ void* host_dlopen_reported(const char* name, int flags, const ImageState* reques
   return handle;
 }
 
-bool host_dlsym(void* handle, const char* name, const char* version, void** address) {
+namespace {
+
+bool host_dlsym_impl(void* handle, const char* name, const char* version, void** address,
+                     bool may_execute) {
 #if defined(YUKILINKER_RUNTIME)
-  modules_note_system_call();
+  modules_note_system_call(may_execute);
+#else
+  (void)may_execute;
 #endif
   // The host may re-enter the runtime from here.
   CallbackGuard callback_scope(nullptr);
@@ -103,6 +109,16 @@ bool host_dlsym(void* handle, const char* name, const char* version, void** addr
   return true;
 }
 
+}  // namespace
+
+bool host_dlsym(void* handle, const char* name, const char* version, void** address) {
+  return host_dlsym_impl(handle, name, version, address, true);
+}
+
+bool host_dlsym_no_ifunc(void* handle, const char* name, const char* version, void** address) {
+  return host_dlsym_impl(handle, name, version, address, false);
+}
+
 int host_dlclose(void* handle) {
 #if defined(YUKILINKER_RUNTIME)
   modules_note_system_call();
@@ -114,13 +130,17 @@ int host_dlclose(void* handle) {
   return services.system_dlclose(services.user, handle);
 }
 
-HostCloseResult host_dlclose_checked(void* handle, ImageState* image, CleanupCall& call) {
+HostCloseResult host_dlclose_checked(void* handle, ImageState* image, CleanupCall& call,
+                                     bool may_execute) {
   int status = -1;
-  const bool returned = cleanup_call(image, call, [&] {
-    const auto& services = host_services();
+  const bool returned = cleanup_call(
+      image, call,
+      [&] {
+        const auto& services = host_services();
 
-    status = services.system_dlclose(services.user, handle);
-  });
+        status = services.system_dlclose(services.user, handle);
+      },
+      nullptr, may_execute);
   return {returned, status};
 }
 

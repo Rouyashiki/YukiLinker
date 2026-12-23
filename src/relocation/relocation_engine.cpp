@@ -429,8 +429,94 @@ SymbolTarget symbol_target(ImageState* image, uint32_t index, uint32_t relocatio
     target.address = address;
   }
 #endif
+#if YUKILINKER_FULL
+  if (!image->host && image->has_unwind_symbols && target.found &&
+      is_unwind_or_exception_symbol(name) &&
+      (!target.image || target.image->host || target.image->context != image->context)) {
+    fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, name, version);
+    SymbolTarget refused;
+    refused.failed = true;
+    return refused;
+  }
+#endif
   return target;
 }
+
+#if YUKILINKER_FULL
+// Checks that an unwind or C++ exception ABI relocation resolves within the caller's own
+// non-host PRIVATE context, or remains unresolved (weak 0 or Pass 1 SYMBOL_MISSING). Runs in
+// Pass 0 before host_dlsym can set execution_started so callers can fall back to SYSTEM.
+bool validate_unwind_relocation(ImageState* image, uint32_t index, uint32_t relocation_type) {
+  const auto* symbol = symbol_at(image, index);
+  if (!symbol || !symbol_name_valid(image->symbols, *symbol)) return true;
+  const char* name = image->symbols.strings + symbol->st_name;
+  const char* version = symbol_version(image, index, symbol->st_shndx == SHN_UNDEF);
+  const auto visibility = (symbol->st_other & 3);
+  if (symbol->st_shndx != SHN_UNDEF &&
+      (ELF64_ST_BIND(symbol->st_info) == STB_LOCAL || visibility != STV_DEFAULT || image->symbolic))
+    return true;
+  if (symbol->st_shndx == SHN_UNDEF && module_api_symbol(image, name) != nullptr) return true;
+  ImageState* root = image->load_root ? image->load_root : image;
+  for (auto* candidate = g_first_image; candidate; candidate = candidate->next) {
+    if (candidate->context == root->context && !candidate->premapped && candidate->global_group) {
+      if (find_defined_symbol(candidate, name, version, true, false)) {
+        if (!candidate->host && candidate->context == image->context) return true;
+        return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, name, version);
+      }
+    }
+  }
+  SymbolTarget grown_out;
+  grown_out.failed = true;
+  SymbolTarget target = walk_scope(root, grown_out, [&](const ScopeNode& node, bool* stop) {
+    if (node.system) {
+#if defined(YUKILINKER_RUNTIME)
+      if (probe_system_unwind_symbol(root, node.system, name, version) !=
+          SystemUnwindProbe::kAbsent) {
+        *stop = true;
+        fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, name, version);
+        SymbolTarget refused;
+        refused.failed = true;
+        return refused;
+      }
+#endif
+      return SymbolTarget{};
+    }
+    const bool foreign = node.image->context != root->context;
+    if (!foreign && !node.image->premapped && node.image->global_group) return SymbolTarget{};
+    if (const auto* def = find_defined_symbol(node.image, name, version, true, false)) {
+      *stop = true;
+      if (node.image->host || node.image->context != image->context) {
+        fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, name, version);
+        SymbolTarget refused;
+        refused.failed = true;
+        return refused;
+      }
+      return SymbolTarget{node.image, def, nullptr, true};
+    }
+    return SymbolTarget{};
+  });
+  if (target.failed) {
+    if (!g_operation_error || g_operation_error->code == YUKILINKER_C_OK)
+      (void)scope_failed(GlobalLookup::Relocation);
+    return false;
+  }
+  if (target.found) return true;
+#if defined(YUKILINKER_RUNTIME)
+  if (symbol->st_shndx == SHN_UNDEF && image->context->host_imports) {
+    const HostImportResult imported = resolve_host_import(image, name, version, relocation_type);
+    if (imported.failed) return false;
+    if (imported.refused)
+      return fail_refused(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, imported.reason,
+                          imported.library, name, version);
+    if (imported.found)
+      return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, name, version);
+  }
+#else
+  (void)relocation_type;
+#endif
+  return true;
+}
+#endif
 
 // Takes the target the caller already looked up, so a relocation is resolved exactly once.
 SymbolResolution resolve_symbol(ImageState* image, uint32_t index, const SymbolTarget& target) {
@@ -801,6 +887,7 @@ struct LookupCache {
   uint32_t index = 0;      // 0 is empty: STN_UNDEF is never looked up.
   bool jump_slot = false;  // A host object valid for an address relocation cannot satisfy a call.
   SymbolTarget target;
+  uint32_t unwind_index = 0;  // Pass 0 cache for validated unwind/exception symbol indexes.
 };
 
 bool apply_relocation(ImageState* image, const ElfRelocation& relocation, LookupCache* cache) {
@@ -849,6 +936,10 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
       const char* name = string_at(image, symbol->st_name);
       if (name && !strncmp(name, "__emutls_v.", 11)) image->passive_emutls = false;
     }
+    if (symbol_index && !image->host && image->has_unwind_symbols && symbol_value_type(type)) {
+      const char* name = string_at(image, symbol->st_name);
+      if (is_unwind_or_exception_symbol(name)) image->relocations.unwind = true;
+    }
 #endif
     // Initial-exec TLS has no static block here; only a weak symbol that stays undefined works.
     if (static_tls && (!symbol || ELF64_ST_BIND(symbol->st_info) != STB_WEAK))
@@ -860,14 +951,18 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
   if (g_relocation_pass == 0) {
 #if YUKILINKER_FULL
     if (!image->host && image->has_emutls_controls && symbol_index) {
-      const char* name = string_at(image, image->symbols.entries[symbol_index].st_name);
-      if (name && !strncmp(name, "__emutls_v.", 11) &&
-          symbol_target(image, symbol_index, type).failed) {
-        name_relocation(relocation.r_offset, type);
-        return false;
+      const auto* symbol = symbol_at(image, symbol_index);
+      const char* name = symbol ? string_at(image, symbol->st_name) : nullptr;
+      if (name && !strncmp(name, "__emutls_v.", 11)) {
+        cache->unwind_index = 0;
+        if (symbol_target(image, symbol_index, type).failed) {
+          name_relocation(relocation.r_offset, type);
+          return false;
+        }
       }
     }
     if (tls) {
+      cache->unwind_index = 0;
       TlsReference reference;
       // A module-id relocation ignores its addend, including the initial GOT word in REL.
       const auto tls_addend = type == arch::kDtpMod ? 0 : addend;
@@ -879,6 +974,17 @@ bool apply_relocation(ImageState* image, const ElfRelocation& relocation, Lookup
       if (static_tls && !reference.unresolved_weak)
         return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS, nullptr, nullptr,
                     relocation.r_offset, type);
+    }
+    if (!image->host && image->relocations.unwind && symbol_index && symbol_value_type(type)) {
+      const auto* symbol = symbol_at(image, symbol_index);
+      const char* name = symbol ? string_at(image, symbol->st_name) : nullptr;
+      if (is_unwind_or_exception_symbol(name) && symbol_index != cache->unwind_index) {
+        if (!validate_unwind_relocation(image, symbol_index, type)) {
+          name_relocation(relocation.r_offset, type);
+          return false;
+        }
+        cache->unwind_index = symbol_index;
+      }
     }
 #else
     if (tls) return fail(YUKILINKER_C_UNSUPPORTED, YUKILINKER_C_RELOCATIONS);
@@ -1110,7 +1216,7 @@ bool relocate_image(ImageState* image) {
     return replayed || fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_RELOCATIONS);
   }
   auto& set = image->relocations;
-  if (g_relocation_pass == 0 && !set.tls) return true;
+  if (g_relocation_pass == 0 && !set.tls && !set.unwind) return true;
   // One entry serves every table of the image in this pass, as in the system linker.
   LookupCache cache;
   // Pass -1 records every byte a relocation writes and refuses the first one written twice. It
@@ -1125,6 +1231,7 @@ bool relocate_image(ImageState* image) {
 #else
     set.tls = false;
 #endif
+    set.unwind = false;
   }
   const bool valid =
       apply_relr_span(image) && apply_packed(image, &cache) &&
@@ -1135,8 +1242,13 @@ bool relocate_image(ImageState* image) {
   if (g_relocation_pass == -1 && image->passive_emutls && !image->host)
     image->managed_emutls = true;
 #endif
-  // A table pass -1 refused may still hold a TLS relocation past the one it stopped at.
-  if (!valid) set.tls = true;
+  // A table pass -1 refused may still hold a TLS or unwind relocation past the one it stopped at.
+  if (!valid) {
+    set.tls = true;
+#if YUKILINKER_FULL
+    set.unwind = !image->host && image->has_unwind_symbols;
+#endif
+  }
   return valid || fail(YUKILINKER_C_INVALID_ELF, YUKILINKER_C_RELOCATIONS);
 }
 

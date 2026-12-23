@@ -42,6 +42,8 @@ struct Dependency {
   bool apply_open_flags = false;
   // Resolved through one of the namespace's links, so it never takes the open's flags.
   bool linked = false;
+  // Acquired via RTLD_NOLOAD (already resident in the system linker).
+  bool system_noload = false;
 #if YUKILINKER_FULL
   // Index of a control bound across this PRIVATE edge when either image is trusted.
   uint32_t emutls_control = 0;
@@ -186,6 +188,7 @@ struct ImageState {
   bool has_local_emutls_accessor = false;
   bool managed_emutls = false;
   bool has_emutls_controls = false;
+  bool has_unwind_symbols = false;
   // Defines controls without its own accessor or a relocation that uses a control.
   bool passive_emutls = false;
   bool mixed_emutls_accessors = false;

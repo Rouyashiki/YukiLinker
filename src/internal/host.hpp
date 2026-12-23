@@ -50,8 +50,12 @@ void* host_dlopen(const char* name, int flags, const void* extension, const Imag
 void* host_dlopen_reported(const char* name, int flags, const ImageState* requester);
 // A miss consumes the host's dlerror as well: every caller reports its own.
 bool host_dlsym(void* handle, const char* name, const char* version, void** address);
+// Only for callers that already verified via host_iterate_phdr that no matching candidate defines
+// (name, version) as STT_GNU_IFUNC or STT_TLS; still records abandonment entry.
+bool host_dlsym_no_ifunc(void* handle, const char* name, const char* version, void** address);
 int host_dlclose(void* handle);
-HostCloseResult host_dlclose_checked(void* handle, ImageState* image, CleanupCall& call);
+HostCloseResult host_dlclose_checked(void* handle, ImageState* image, CleanupCall& call,
+                                     bool may_execute = true);
 int host_dladdr(const void* address, Dl_info* info);
 char* host_dlerror();
 int host_iterate_phdr(int (*callback)(struct dl_phdr_info*, size_t, void*), void* data);

@@ -430,6 +430,338 @@ static void* close_exception_module(void* opaque) {
   return NULL;
 }
 
+struct unwind_worker_args {
+  void* configure;
+  void* caught;
+  void* backtrace;
+  void* four;
+  void* caught_count;
+  void* escape;
+  int counts[8];
+  int cleaned;
+};
+
+static void* run_exported_unwind_worker(void* opaque) {
+  struct unwind_worker_args* args = (struct unwind_worker_args*)opaque;
+  void (*configure)(int*);
+  int (*caught)(void);
+  int (*backtrace)(void);
+  memcpy((void*)&configure, (const void*)&args->configure, sizeof(configure));
+  memcpy((void*)&caught, (const void*)&args->caught, sizeof(caught));
+  memcpy((void*)&backtrace, (const void*)&args->backtrace, sizeof(backtrace));
+  configure(args->counts);
+  assert(caught() == 73 && args->counts[3] == 1);
+  assert(backtrace() > 0);
+  uintptr_t out = 0;
+  assert(!yukilinker_c_call_module(args->four, 2U, 0U, 0U, (uintptr_t)&args->counts[3], &out));
+  assert(args->counts[3] == 2);
+  return NULL;
+}
+
+static void* run_private_cxx_worker(void* opaque) {
+  struct unwind_worker_args* args = (struct unwind_worker_args*)opaque;
+  int (*caught_count)(int*);
+  memcpy((void*)&caught_count, (const void*)&args->caught_count, sizeof(caught_count));
+  assert(caught_count(&args->cleaned) == 73 && args->cleaned == 1);
+  uintptr_t out = 0;
+  assert(!yukilinker_c_call_module(args->escape, 0U, 0U, 0U, (uintptr_t)&args->cleaned, &out));
+  assert(args->cleaned == 2);
+  return NULL;
+}
+
+static void check_unwind_gate_policies(yukilinker_c_runtime* runtime, const char* directory) {
+  char path[4096];
+  yukilinker_c_error error = {0};
+  yukilinker_c_open_options options = {
+      .size = sizeof(options), .flags = RTLD_NOW, .backend = YUKILINKER_C_BACKEND_PRIVATE};
+
+  /* 1. Unused exceptions with dead default-visibility libc++abi exports. */
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_dead.so", directory);
+  yukilinker_c_handle dead = yukilinker_c_open_path(runtime, path, &options, &error);
+  if (!dead.generation)
+    fprintf(stderr, "dead-export open failed: code=%u stage=%u symbol=%s\n", error.detail.code,
+            error.detail.stage, error.detail.symbol);
+  assert(dead.generation);
+  assert(exception_symbol(runtime, dead, "__cxa_throw") != NULL);
+  assert(exception_symbol(runtime, dead, "__gxx_personality_v0") != NULL);
+  int (*answer)(void);
+  void* answer_addr = exception_symbol(runtime, dead, "exception_answer");
+  memcpy((void*)&answer, (const void*)&answer_addr, sizeof(answer));
+  assert(answer() == 42);
+  yukilinker_c_close_result closing = yukilinker_c_close(runtime, dead);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+
+  /* 2. Self-contained static C++ runtime without --exclude-libs,ALL via premap_fd + activate. */
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_exported.so", directory);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  yukilinker_c_open_options exported_options = options;
+  exported_options.origin = "liblinker_exceptions_exported.so";
+  yukilinker_c_handle exported = yukilinker_c_premap_fd(runtime, fd, &exported_options, &error);
+  assert(close(fd) == 0);
+  if (!exported.generation)
+    fprintf(stderr, "exported premap failed: code=%u stage=%u symbol=%s\n", error.detail.code,
+            error.detail.stage, error.detail.symbol);
+  assert(exported.generation);
+  assert(yukilinker_c_activate(runtime, exported, &error) == YUKILINKER_C_OK);
+  assert(exception_symbol(runtime, exported, "__cxa_throw") != NULL);
+  assert(exception_symbol(runtime, exported, "__gxx_personality_v0") != NULL);
+  struct unwind_worker_args worker_args = {
+      .configure = exception_symbol(runtime, exported, "exception_configure"),
+      .caught = exception_symbol(runtime, exported, "exception_caught"),
+      .backtrace = exception_symbol(runtime, exported, "exception_backtrace"),
+      .four = exception_symbol(runtime, exported, "exception_four"),
+  };
+  pthread_t worker;
+  assert(pthread_create(&worker, NULL, run_exported_unwind_worker, &worker_args) == 0);
+  assert(pthread_join(worker, NULL) == 0);
+  closing = yukilinker_c_close(runtime, exported);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+
+  /* 3. Same-context private shared C++ ABI closure. */
+  yukilinker_c_context* context = yukilinker_c_context_create(runtime, directory, NULL, NULL);
+  assert(context);
+  yukilinker_c_open_options ctx_options = options;
+  ctx_options.context = context;
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_private_cxx.so", directory);
+  yukilinker_c_handle private_cxx = yukilinker_c_open_path(runtime, path, &ctx_options, &error);
+  if (!private_cxx.generation)
+    fprintf(stderr, "private_cxx open failed: code=%u stage=%u symbol=%s\n", error.detail.code,
+            error.detail.stage, error.detail.symbol);
+  assert(private_cxx.generation);
+  struct unwind_worker_args priv_args = {
+      .caught_count = exception_symbol(runtime, private_cxx, "exception_caught_count"),
+      .escape = exception_symbol(runtime, private_cxx, "exception_throw_escape"),
+  };
+  assert(pthread_create(&worker, NULL, run_private_cxx_worker, &priv_args) == 0);
+  assert(pthread_join(worker, NULL) == 0);
+  closing = yukilinker_c_close(runtime, private_cxx);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+  assert(yukilinker_c_context_destroy(runtime, context));
+
+  /* 4. Cross-context linked namespace unwind/exception provider must be refused pre-execution. */
+  yukilinker_c_namespace* ns_provider = yukilinker_c_namespace_create(runtime, NULL);
+  yukilinker_c_namespace* ns_consumer = yukilinker_c_namespace_create(runtime, NULL);
+  assert(ns_provider && ns_consumer);
+  assert(yukilinker_c_namespace_link(
+             runtime, ns_provider, NULL,
+             YUKILINKER_C_NAMESPACE_LINK_SYSTEM | YUKILINKER_C_NAMESPACE_LINK_ALL,
+             NULL) == YUKILINKER_C_OK);
+  assert(yukilinker_c_namespace_link(runtime, ns_consumer, ns_provider, 0,
+                                     "liblinker_exceptions_exported.so") == YUKILINKER_C_OK);
+  assert(yukilinker_c_namespace_link(runtime, ns_consumer, NULL, YUKILINKER_C_NAMESPACE_LINK_SYSTEM,
+                                     "libc.so:libdl.so:libm.so") == YUKILINKER_C_OK);
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_exported.so", directory);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  yukilinker_c_open_options prov_options = options;
+  prov_options.namespace_scope = ns_provider;
+  prov_options.origin = "liblinker_exceptions_exported.so";
+  yukilinker_c_handle ns_prov_handle = yukilinker_c_open_fd(runtime, fd, &prov_options, &error);
+  if (!ns_prov_handle.generation)
+    fprintf(stderr, "ns_provider open failed: code=%u stage=%u symbol=%s\n", error.detail.code,
+            error.detail.stage, error.detail.symbol);
+  assert(close(fd) == 0 && ns_prov_handle.generation);
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_private_cxx.so", directory);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  yukilinker_c_open_options cons_options = options;
+  cons_options.namespace_scope = ns_consumer;
+  cons_options.origin = "cross_ns_consumer.so";
+  yukilinker_c_handle ns_cons_handle = yukilinker_c_open_fd(runtime, fd, &cons_options, &error);
+  assert(close(fd) == 0);
+  if (ns_cons_handle.generation || error.detail.code != YUKILINKER_C_UNSUPPORTED ||
+      error.detail.stage != YUKILINKER_C_RELOCATIONS ||
+      error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED || error.detail.execution_started ||
+      error.detail.cleanup_incomplete || error.detail.relocation_type == 0)
+    fprintf(stderr,
+            "ns_consumer: gen=%llu code=%u stage=%u exec=%u started=%u cleanup=%u reloc=%u "
+            "sym=%s\n",
+            (unsigned long long)ns_cons_handle.generation, error.detail.code, error.detail.stage,
+            error.execution, error.detail.execution_started, error.detail.cleanup_incomplete,
+            error.detail.relocation_type, error.detail.symbol);
+  assert(!ns_cons_handle.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+         error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+         error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED && !error.detail.execution_started &&
+         !error.detail.cleanup_incomplete && error.detail.relocation_type != 0);
+  closing = yukilinker_c_close(runtime, ns_prov_handle);
+  assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+  assert(yukilinker_c_namespace_destroy(runtime, ns_consumer) == YUKILINKER_C_OK);
+  assert(yukilinker_c_namespace_destroy(runtime, ns_provider) == YUKILINKER_C_OK);
+
+  /* 5. System C++ ABI provider refusal with clean SYSTEM fallback. */
+  yukilinker_c_open_options sys_options = {
+      .size = sizeof(sys_options), .flags = RTLD_NOW, .backend = YUKILINKER_C_BACKEND_SYSTEM};
+  snprintf(path, sizeof(path), "%s/sdk/libexception_sysrt.so", directory);
+  yukilinker_c_handle sys_rt = yukilinker_c_open_path(runtime, path, &sys_options, &error);
+  assert(sys_rt.generation);
+  context = yukilinker_c_context_create(runtime, directory, NULL, NULL);
+  assert(context);
+  ctx_options.context = context;
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_system_cxx.so", directory);
+  yukilinker_c_handle sys_refused = yukilinker_c_open_path(runtime, path, &ctx_options, &error);
+  assert(!sys_refused.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+         error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+         error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED && !error.detail.execution_started &&
+         !error.detail.cleanup_incomplete && error.detail.relocation_type != 0);
+  yukilinker_c_handle sys_mod = yukilinker_c_open_path(runtime, path, &sys_options, &error);
+  assert(sys_mod.generation);
+  int (*caught_count)(int*);
+  void* cc_addr = exception_symbol(runtime, sys_mod, "exception_caught_count");
+  memcpy((void*)&caught_count, (const void*)&cc_addr, sizeof(caught_count));
+  int cleaned = 0;
+  assert(caught_count(&cleaned) == 73 && cleaned == 1);
+  closing = yukilinker_c_close(runtime, sys_mod);
+  assert(!closing.handle_valid && closing.info.reference == YUKILINKER_C_REFERENCE_RELEASED);
+  closing = yukilinker_c_close(runtime, sys_rt);
+  assert(!closing.handle_valid && closing.info.reference == YUKILINKER_C_REFERENCE_RELEASED);
+  assert(yukilinker_c_context_destroy(runtime, context));
+
+#if defined(YUKILINKER_TEST_SYS_UNWIND)
+  /* 6. System Bionic libc.so _Unwind_Backtrace@LIBC_R refusal with clean SYSTEM fallback. */
+  snprintf(path, sizeof(path), "%s/liblinker_sys_unwind.so", directory);
+  yukilinker_c_handle unwind_refused = yukilinker_c_open_path(runtime, path, &options, &error);
+  if (unwind_refused.generation || error.detail.code != YUKILINKER_C_UNSUPPORTED ||
+      error.detail.stage != YUKILINKER_C_RELOCATIONS ||
+      strcmp(error.detail.symbol, "_Unwind_Backtrace") != 0 ||
+      error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED || error.detail.execution_started ||
+      error.detail.cleanup_incomplete || error.detail.relocation_type == 0)
+    fprintf(stderr,
+            "unwind_refused: gen=%llu code=%u stage=%u exec=%u started=%u cleanup=%u reloc=%u "
+            "sym=%s ver=%s\n",
+            (unsigned long long)unwind_refused.generation, error.detail.code, error.detail.stage,
+            error.execution, error.detail.execution_started, error.detail.cleanup_incomplete,
+            error.detail.relocation_type, error.detail.symbol, error.detail.version);
+  assert(!unwind_refused.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+         error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+         strcmp(error.detail.symbol, "_Unwind_Backtrace") == 0 &&
+         error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED && !error.detail.execution_started &&
+         !error.detail.cleanup_incomplete && error.detail.relocation_type != 0);
+  yukilinker_c_handle unwind_sys = yukilinker_c_open_path(runtime, path, &sys_options, &error);
+  assert(unwind_sys.generation);
+  int (*sys_backtrace)(void);
+  void* bt_addr = exception_symbol(runtime, unwind_sys, "exception_sys_backtrace");
+  memcpy((void*)&sys_backtrace, (const void*)&bt_addr, sizeof(sys_backtrace));
+  assert(sys_backtrace() > 0);
+  closing = yukilinker_c_close(runtime, unwind_sys);
+  assert(!closing.handle_valid && closing.info.reference == YUKILINKER_C_REFERENCE_RELEASED);
+#endif
+  /* 7. namespace_host_import supplying an -fno-exceptions C++ ABI state API must be refused. */
+  snprintf(path, sizeof(path), "%s/sdk/libexception_sysrt.so", directory);
+  sys_rt = yukilinker_c_open_path(runtime, path, &sys_options, &error);
+  assert(sys_rt.generation);
+  yukilinker_c_namespace* ns_host = yukilinker_c_namespace_create(runtime, NULL);
+  assert(ns_host);
+  assert(yukilinker_c_namespace_link(runtime, ns_host, NULL, YUKILINKER_C_NAMESPACE_LINK_SYSTEM,
+                                     "libc.so:libdl.so:libm.so") == YUKILINKER_C_OK);
+  yukilinker_c_host_import host_import = {
+      .size = sizeof(host_import),
+      .library = "libexception_sysrt.so",
+      .symbols = "__cxa_uncaught_exceptions",
+  };
+  assert(yukilinker_c_namespace_host_import(runtime, ns_host, &host_import) == YUKILINKER_C_OK);
+  yukilinker_c_open_options host_options = options;
+  host_options.namespace_scope = ns_host;
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_host_import.so", directory);
+  yukilinker_c_handle host_refused = yukilinker_c_open_path(runtime, path, &host_options, &error);
+  if (host_refused.generation || error.detail.code != YUKILINKER_C_UNSUPPORTED ||
+      error.detail.stage != YUKILINKER_C_RELOCATIONS ||
+      strcmp(error.detail.symbol, "__cxa_uncaught_exceptions") != 0 ||
+      error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED || error.detail.execution_started ||
+      error.detail.cleanup_incomplete || error.detail.relocation_type == 0)
+    fprintf(stderr,
+            "host_import: gen=%llu code=%u stage=%u exec=%u started=%u cleanup=%u reloc=%u "
+            "sym=%s\n",
+            (unsigned long long)host_refused.generation, error.detail.code, error.detail.stage,
+            error.execution, error.detail.execution_started, error.detail.cleanup_incomplete,
+            error.detail.relocation_type, error.detail.symbol);
+  assert(!host_refused.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+         error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+         strcmp(error.detail.symbol, "__cxa_uncaught_exceptions") == 0 &&
+         error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED && !error.detail.execution_started &&
+         !error.detail.cleanup_incomplete && error.detail.relocation_type != 0);
+  assert(yukilinker_c_namespace_destroy(runtime, ns_host) == YUKILINKER_C_OK);
+  closing = yukilinker_c_close(runtime, sys_rt);
+  assert(!closing.handle_valid && closing.info.reference == YUKILINKER_C_REFERENCE_RELEASED);
+
+  /* 8. Same-context trusted_runtime=1 unwind/exception provider (LOCAL and GLOBAL). */
+  const uint32_t trusted_flags[2] = {0U, (uint32_t)RTLD_GLOBAL};
+  for (size_t i = 0; i < 2; ++i) {
+    context = yukilinker_c_context_create(runtime, directory, NULL, NULL);
+    assert(context);
+    yukilinker_c_open_options trusted_options = options;
+    trusted_options.context = context;
+    trusted_options.flags = RTLD_NOW | trusted_flags[i];
+    trusted_options.trusted_runtime = 1;
+    snprintf(path, sizeof(path), "%s/liblinker_exceptions_exported.so", directory);
+    yukilinker_c_handle trusted_prov =
+        yukilinker_c_open_path(runtime, path, &trusted_options, &error);
+    if (!trusted_prov.generation)
+      fprintf(stderr, "trusted_prov[%zu] open failed: code=%u stage=%u sym=%s\n", i,
+              error.detail.code, error.detail.stage, error.detail.symbol);
+    assert(trusted_prov.generation);
+    yukilinker_c_open_options priv_options = options;
+    priv_options.context = context;
+    snprintf(path, sizeof(path), "%s/liblinker_exceptions_private_cxx.so", directory);
+    yukilinker_c_handle trusted_refused =
+        yukilinker_c_open_path(runtime, path, &priv_options, &error);
+    if (trusted_refused.generation || error.detail.code != YUKILINKER_C_UNSUPPORTED ||
+        error.detail.stage != YUKILINKER_C_RELOCATIONS ||
+        error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED || error.detail.execution_started ||
+        error.detail.cleanup_incomplete || error.detail.relocation_type == 0)
+      fprintf(stderr,
+              "trusted_refused[%zu]: gen=%llu code=%u stage=%u exec=%u started=%u cleanup=%u "
+              "reloc=%u sym=%s\n",
+              i, (unsigned long long)trusted_refused.generation, error.detail.code,
+              error.detail.stage, error.execution, error.detail.execution_started,
+              error.detail.cleanup_incomplete, error.detail.relocation_type, error.detail.symbol);
+    assert(!trusted_refused.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+           error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+           error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED &&
+           !error.detail.execution_started && !error.detail.cleanup_incomplete &&
+           error.detail.relocation_type != 0);
+    closing = yukilinker_c_close(runtime, trusted_prov);
+    if (trusted_flags[i] & (uint32_t)RTLD_GLOBAL) {
+      assert(closing.handle_valid && !closing.info.private_mapping_unmapped);
+      assert(yukilinker_c_context_destroy(runtime, context));
+      closing = yukilinker_c_close(runtime, trusted_prov);
+      assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+    } else {
+      assert(!closing.handle_valid && closing.info.private_mapping_unmapped);
+      assert(yukilinker_c_context_destroy(runtime, context));
+    }
+  }
+
+  /* 9. Multi-hop private closure: root has no unwind symbols, child binds system C++ ABI. */
+  snprintf(path, sizeof(path), "%s/sdk/libexception_sysrt.so", directory);
+  sys_rt = yukilinker_c_open_path(runtime, path, &sys_options, &error);
+  assert(sys_rt.generation);
+  context = yukilinker_c_context_create(runtime, directory, NULL, NULL);
+  assert(context);
+  ctx_options.context = context;
+  snprintf(path, sizeof(path), "%s/liblinker_exceptions_sys_wrapper.so", directory);
+  yukilinker_c_handle wrapper_refused = yukilinker_c_open_path(runtime, path, &ctx_options, &error);
+  if (wrapper_refused.generation || error.detail.code != YUKILINKER_C_UNSUPPORTED ||
+      error.detail.stage != YUKILINKER_C_RELOCATIONS ||
+      error.execution != YUKILINKER_C_EXECUTION_NOT_STARTED || error.detail.execution_started ||
+      error.detail.cleanup_incomplete || error.detail.relocation_type == 0)
+    fprintf(stderr,
+            "wrapper_refused: gen=%llu code=%u stage=%u exec=%u started=%u cleanup=%u reloc=%u "
+            "sym=%s\n",
+            (unsigned long long)wrapper_refused.generation, error.detail.code, error.detail.stage,
+            error.execution, error.detail.execution_started, error.detail.cleanup_incomplete,
+            error.detail.relocation_type, error.detail.symbol);
+  assert(!wrapper_refused.generation && error.detail.code == YUKILINKER_C_UNSUPPORTED &&
+         error.detail.stage == YUKILINKER_C_RELOCATIONS &&
+         error.execution == YUKILINKER_C_EXECUTION_NOT_STARTED && !error.detail.execution_started &&
+         !error.detail.cleanup_incomplete && error.detail.relocation_type != 0);
+  assert(yukilinker_c_context_destroy(runtime, context));
+  closing = yukilinker_c_close(runtime, sys_rt);
+  assert(!closing.handle_valid && closing.info.reference == YUKILINKER_C_REFERENCE_RELEASED);
+
+  puts("PASS PRIVATE unwind/exception closure gate, cross-context and SYSTEM fallback checks");
+}
+
 static void check_module_exceptions(yukilinker_c_runtime* runtime, const char* directory) {
   // Static libc++abi owns emulated TLS. Let each throwing thread exit before
   // checking unload, so the test respects the same TLS lifetime as real modules.
@@ -492,6 +824,7 @@ static void check_module_exceptions(yukilinker_c_runtime* runtime, const char* d
   }
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  check_unwind_gate_policies(runtime, directory);
   puts("PASS C host external exceptions, callback cleanup and same-process retries");
 }
 #endif

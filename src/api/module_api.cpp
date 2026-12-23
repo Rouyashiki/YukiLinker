@@ -92,6 +92,7 @@ struct Pending {
   Pending* next;
   bool linked = true;
   bool host_entered = false;
+  bool host_execution_unknown = false;
   Pending(ModuleState* runtime_, Slot* slot_)
       : runtime(runtime_), slot(slot_), next(runtime_->pending) {
     runtime->pending = this;
@@ -381,7 +382,7 @@ yukilinker_c_handle open(void* opaque, const char* path, int fd, bool from_fd, b
                    "host system_dlopen failed without an error string");
   }
   pending.finish();
-  if (pending.host_entered) result.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+  if (pending.host_execution_unknown) result.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
   if (output) *output = result;
   if (!raw) {
     *slot = {};
@@ -458,7 +459,7 @@ uint32_t activate(void* opaque, yukilinker_c_handle handle, yukilinker_c_error* 
     return YUKILINKER_C_OK;
   }
   private_error(output, detail);
-  if (pending.host_entered && output) output->execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+  if (pending.host_execution_unknown && output) output->execution = YUKILINKER_C_EXECUTION_UNKNOWN;
   return detail.code != YUKILINKER_C_OK ? detail.code : YUKILINKER_C_INVALID_ELF;
 }
 
@@ -500,7 +501,7 @@ yukilinker_c_lookup_result lookup(void* opaque, yukilinker_c_handle handle, cons
       system_error(services, &result.error, YUKILINKER_C_SYMBOL_MISSING, YUKILINKER_C_METADATA,
                    "host system_dlsym failed without an error string");
   }
-  if (pending.host_entered) result.error.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+  if (pending.host_execution_unknown) result.error.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
   if (slot->state == YUKILINKER_C_HANDLE_UNCERTAIN) {
     result.address = nullptr;
     result.found = 0;
@@ -603,7 +604,7 @@ yukilinker_c_close_result close(void* opaque, yukilinker_c_handle handle) {
     if (result.error.detail.cleanup_incomplete) slot->reasons |= YUKILINKER_C_RETENTION_CLEANUP;
   }
   pending.finish();
-  if (pending.host_entered) result.error.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
+  if (pending.host_execution_unknown) result.error.execution = YUKILINKER_C_EXECUTION_UNKNOWN;
   info(*slot, &result.info);
   if ((slot->backend == YUKILINKER_C_BACKEND_SYSTEM &&
        slot->reference == YUKILINKER_C_REFERENCE_RELEASED) ||
@@ -677,17 +678,21 @@ void modules_free_state() {
   __atomic_store_n(&g_tracking, false, __ATOMIC_RELEASE);
 }
 
-void modules_note_system_call_locked() {
+void modules_note_system_call_locked(bool may_execute) {
   if (!__atomic_load_n(&g_tracking, __ATOMIC_ACQUIRE)) return;
   if (!g_runtime_owner || !g_runtime_owner->modules) return;
-  for (auto* pending = g_runtime_owner->modules->pending; pending; pending = pending->next)
-    if (pthread_equal(pending->thread, pthread_self())) pending->host_entered = true;
+  for (auto* pending = g_runtime_owner->modules->pending; pending; pending = pending->next) {
+    if (pthread_equal(pending->thread, pthread_self())) {
+      pending->host_entered = true;
+      if (may_execute) pending->host_execution_unknown = true;
+    }
+  }
 }
 
-void modules_note_system_call() {
+void modules_note_system_call(bool may_execute) {
   if (!__atomic_load_n(&g_tracking, __ATOMIC_ACQUIRE)) return;
   OperationGuard operation;
-  modules_note_system_call_locked();
+  modules_note_system_call_locked(may_execute);
 }
 
 void* module_runtime_create(const yukilinker_c_host_services* services) {

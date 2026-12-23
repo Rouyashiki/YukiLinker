@@ -25,11 +25,12 @@ bool establish_symbol_count(ImageState* image, const DynamicParse& parse);
 bool validate_versions(ImageState* image);
 #if YUKILINKER_FULL
 bool rebindable_emutls_accessor(const ImageState* image, const ElfW(Sym) & symbol);
+bool is_unwind_or_exception_symbol(const char* name);
 // An export controls caller-stub routing even while only the loading thread can resolve the image.
 bool has_exported_symbol(const ImageState& image, const char* name, const char* version);
 #endif
-// Classifies emutls accessors and controls. Returns the first symbol that needs a system runtime
-// ("" for an unreadable name), or null.
+// Classifies emutls and unwind/exception symbols. Returns the first symbol that unconditionally
+// needs a system runtime ("" for an unreadable name), or null.
 const char* classify_runtime_symbols(ImageState* image);
 const char* string_at(const ImageState* image, size_t offset);
 // The Verneed after need in its chain, which validate_versions checked: inside the image, aligned.
@@ -67,6 +68,7 @@ struct LinkResolution {
   LinkOutcome outcome = LinkOutcome::kUnlinked;
   ImageState* image = nullptr;
   void* system_handle = nullptr;
+  bool system_noload = false;
 };
 // One hop through the requester's namespace links, in the order they were added. A system link
 // asks the host without loading first and then with flags; it may drop the lock.

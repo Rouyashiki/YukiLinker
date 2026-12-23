@@ -50,4 +50,12 @@ HostImportResult resolve_host_import(ImageState* image, const char* name, const 
 HostImportResult lookup_host_import(Context* context, ImageState* caller, uint32_t mask,
                                     const char* name, const char* version);
 
+enum class SystemUnwindProbe { kAbsent, kResolved, kUnsafe };
+
+// Probes whether a system dependency handle resolves an unwind or C++ exception ABI symbol
+// without running a host STT_GNU_IFUNC resolver or touching STT_TLS. Never sets
+// execution_started.
+SystemUnwindProbe probe_system_unwind_symbol(ImageState* requester, void* handle, const char* name,
+                                             const char* version);
+
 }  // namespace yukilinker::internal

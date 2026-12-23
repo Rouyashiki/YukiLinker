@@ -250,6 +250,9 @@ struct RelocationSet {
   // Pass 0 checks ELF TLS relocations and emutls control bindings. Pass -1 clears this if an
   // image needs neither check.
   bool tls = true;
+  // Pass 0 checks unwind and C++ exception ABI bindings. Pass -1 sets this only when a
+  // non-host PRIVATE image has a relocation referencing such a symbol.
+  bool unwind = false;
   DeferredRelocation* deferred = nullptr;
   size_t deferred_count = 0;
   size_t deferred_capacity = 0;

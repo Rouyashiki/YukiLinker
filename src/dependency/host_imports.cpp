@@ -816,16 +816,26 @@ HostImportResult find_host_import(Context* context, ImageState* image, uint32_t 
       // Not defined by any of them (a library one needs may define it): no binding.
       if (defining == 0) continue;
       // Before the host call, over every candidate: whichever one the import's handle turns out
-      // to be, its dlsym runs no resolver and touches no TLS for this name.
-      for (size_t i = 0; i < search.count && !reason; ++i)
-        if (search.candidates[i].defined)
+      // to be, its dlsym runs no resolver and touches no TLS for this name. Only skip marking
+      // execution_unknown when every matching candidate defines the symbol globally/weakly in its
+      // own table, so Bionic's dlsym cannot fall through to an unchecked DT_NEEDED IFUNC.
+      bool safe_no_ifunc = search.count > 0;
+      for (size_t i = 0; i < search.count && !reason; ++i) {
+        if (search.candidates[i].defined) {
           reason = lookup_refusal(search.candidates[i].symbol, relocation_type);
+          const unsigned binding = ELF64_ST_BIND(search.candidates[i].symbol.st_info);
+          if (binding != STB_GLOBAL && binding != STB_WEAK) safe_no_ifunc = false;
+        } else {
+          safe_no_ifunc = false;
+        }
+      }
       if (!reason) {
         // Then the host's own answer for the import's handle.
         bool found;
         {
           CallbackGuard callback_scope(image);
-          found = host_dlsym(entry->handle, name, version, &address);
+          found = safe_no_ifunc ? host_dlsym_no_ifunc(entry->handle, name, version, &address)
+                                : host_dlsym(entry->handle, name, version, &address);
         }
         // The one candidate whose mappings hold the address must be the one whose own entry
         // gives it: bias + st_value, with no wrap, and where its type says.
@@ -886,6 +896,67 @@ HostImportResult resolve_host_import(ImageState* image, const char* name, const 
 HostImportResult lookup_host_import(Context* context, ImageState* caller, uint32_t mask,
                                     const char* name, const char* version) {
   return find_host_import(context, caller, mask, name, version, kLookupReference);
+}
+
+SystemUnwindProbe probe_system_unwind_symbol(ImageState* requester, void* handle, const char* name,
+                                             const char* version) {
+  if (!handle || !name) return SystemUnwindProbe::kAbsent;
+  struct UnwindProbeState {
+    const char* name;
+    const char* version;
+    bool saw_system_tables = false;
+    bool any_defined = false;
+    bool any_unsafe = false;
+  } state{name, version};
+  {
+    CallbackGuard callback_scope(requester);
+    (void)host_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t size, void* opaque) -> int {
+          auto* probe = static_cast<UnwindProbeState*>(opaque);
+          constexpr size_t kPhdrEnd =
+              offsetof(struct dl_phdr_info, dlpi_phnum) + sizeof(info->dlpi_phnum);
+          if (!info || size < kPhdrEnd || !info->dlpi_phdr) return 0;
+          const ElfW(Phdr)* dynamic = nullptr;
+          for (size_t i = 0; i < info->dlpi_phnum && !dynamic; ++i)
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dynamic = &info->dlpi_phdr[i];
+          if (!dynamic) return 0;
+          HostTables tables{};
+          tables.info = info;
+          tables.bias = info->dlpi_addr;
+          const auto* entries = dynamic_pointer<ElfW(Dyn)>(info->dlpi_addr, dynamic->p_vaddr);
+          const size_t count = dynamic->p_memsz / sizeof(ElfW(Dyn));
+          if (!entries || count == 0 || !readable_array(tables, entries, count)) return 0;
+          read_tables(info, entries, count, &tables);
+          if (!tables.symbols || !tables.strings || (!tables.gnu_hash && !tables.sysv_hash))
+            return 0;
+          constexpr size_t kCountersEnd =
+              offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(info->dlpi_subs);
+          if (size >= kCountersEnd && info->dlpi_adds > 0) probe->saw_system_tables = true;
+          const ElfW(Sym)* entry = host_entry(tables, probe->name, probe->version);
+          if (!entry) return 0;
+          const unsigned binding = ELF64_ST_BIND(entry->st_info);
+          const unsigned type = ELF64_ST_TYPE(entry->st_info);
+          if (binding == STB_GLOBAL || binding == STB_WEAK) {
+            probe->any_defined = true;
+            if (type == STT_GNU_IFUNC || type == STT_TLS) {
+              probe->any_unsafe = true;
+              return 1;
+            }
+          }
+          return 0;
+        },
+        &state);
+  }
+  if (state.any_unsafe) return SystemUnwindProbe::kUnsafe;
+  if (state.saw_system_tables && !state.any_defined) return SystemUnwindProbe::kAbsent;
+  void* address = nullptr;
+  bool found = false;
+  {
+    CallbackGuard callback_scope(requester);
+    found = state.saw_system_tables ? host_dlsym_no_ifunc(handle, name, version, &address)
+                                    : host_dlsym(handle, name, version, &address);
+  }
+  return found ? SystemUnwindProbe::kResolved : SystemUnwindProbe::kAbsent;
 }
 
 }  // namespace yukilinker::internal

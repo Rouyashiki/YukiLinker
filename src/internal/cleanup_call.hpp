@@ -20,7 +20,7 @@ inline bool cleanup_failure(uint32_t code) {
 // cleanup; the pinned image and persistent record survive reentry and abandonment.
 template <typename Invoke>
 bool cleanup_call(ImageState* image, CleanupCall& call, Invoke invoke,
-                  yukilinker_c_error_detail* output = nullptr) {
+                  yukilinker_c_error_detail* output = nullptr, bool may_execute = true) {
   const auto refused = [&](uint32_t code) {
     if (!output) return cleanup_failure(code);
     output->code = code;
@@ -34,18 +34,32 @@ bool cleanup_call(ImageState* image, CleanupCall& call, Invoke invoke,
     return refused(YUKILINKER_C_BUSY);
   call.state = CleanupState::Pending;
   bool returned = false;
+  struct CleanupEnter {
+    CleanupCall* call;
+#if defined(YUKILINKER_RUNTIME)
+    bool may_execute;
+#endif
+  } enter{
+      &call,
+#if defined(YUKILINKER_RUNTIME)
+      may_execute,
+#endif
+  };
+#if !defined(YUKILINKER_RUNTIME)
+  (void)may_execute;
+#endif
   {
     CallbackGuard scope(
         image, CallbackGuard::Code::Host, false,
         [](ImageState*, void* argument) {
-          auto& pending = *static_cast<CleanupCall*>(argument);
-          pending.thread = pthread_self();
-          pending.state = CleanupState::Calling;
+          auto& context = *static_cast<CleanupEnter*>(argument);
+          context.call->thread = pthread_self();
+          context.call->state = CleanupState::Calling;
 #if defined(YUKILINKER_RUNTIME)
-          modules_note_system_call_locked();
+          modules_note_system_call_locked(context.may_execute);
 #endif
         },
-        &call);
+        &enter);
 #if YUKILINKER_FULL
     if (scope.linked && scope.saved_state)
 #endif

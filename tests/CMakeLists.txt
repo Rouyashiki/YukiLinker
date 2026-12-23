@@ -62,14 +62,73 @@ if(NOT YUKILINKER_CFI)
   endforeach()
   add_dependencies(c_host premap_track premap_ifunc)
 endif()
+set(test_api "${ANDROID_PLATFORM_LEVEL}")
+if(NOT test_api)
+  set(test_api "${CMAKE_SYSTEM_VERSION}")
+endif()
 if(NOT YUKILINKER_CFI)
   add_library(linker_exceptions SHARED exception_module.cpp)
   target_link_libraries(linker_exceptions PRIVATE YukiLinker::headers dl)
   target_compile_options(linker_exceptions PRIVATE -fexceptions -fno-emulated-tls)
   target_link_options(linker_exceptions PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384
     -Wl,--exclude-libs,ALL)
-  add_dependencies(c_host linker_exceptions)
+  # Self-contained static C++ runtime with default-visibility libc++abi exports.
+  add_library(linker_exceptions_exported SHARED exception_module.cpp)
+  target_link_libraries(linker_exceptions_exported PRIVATE YukiLinker::headers dl)
+  target_compile_options(linker_exceptions_exported PRIVATE -fexceptions -fno-emulated-tls)
+  target_link_options(linker_exceptions_exported PRIVATE -static-libstdc++ -Wl,-z,max-page-size=16384)
+  # No exceptions compiled in, but dead libc++abi exception/personality exports survive in .dynsym.
+  add_library(linker_exceptions_dead SHARED exception_module.cpp)
+  target_compile_definitions(linker_exceptions_dead PRIVATE YUKILINKER_TEST_EXCEPTION_DEAD_EXPORTS=1)
+  target_compile_options(linker_exceptions_dead PRIVATE -fno-exceptions -fno-emulated-tls)
+  target_link_options(linker_exceptions_dead PRIVATE -static-libstdc++
+    -Wl,-u,__cxa_throw,-u,__gxx_personality_v0,-z,max-page-size=16384)
+  # Consumer importing C++ ABI symbols from a private dependency in the same context.
+  add_library(linker_exceptions_private_cxx SHARED exception_module.cpp)
+  target_compile_definitions(linker_exceptions_private_cxx PRIVATE YUKILINKER_TEST_EXCEPTION_CONSUMER=1)
+  target_compile_options(linker_exceptions_private_cxx PRIVATE -fexceptions -fno-emulated-tls)
+  target_link_libraries(linker_exceptions_private_cxx PRIVATE linker_exceptions_exported)
+  target_link_options(linker_exceptions_private_cxx PRIVATE -nostdlib++ -Wl,-z,max-page-size=16384)
+  # System-side C++ ABI provider outside the PRIVATE fixture directory.
+  add_library(exception_sysrt SHARED exception_module.cpp)
+  set_target_properties(exception_sysrt PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk")
+  target_link_libraries(exception_sysrt PRIVATE YukiLinker::headers dl)
+  target_compile_options(exception_sysrt PRIVATE -fexceptions -fno-emulated-tls)
+  target_link_options(exception_sysrt PRIVATE -static-libstdc++ -Wl,-u,__cxa_uncaught_exceptions
+    -Wl,-z,max-page-size=16384)
+  # Consumer importing C++ ABI symbols from the system-side provider.
+  add_library(linker_exceptions_system_cxx SHARED exception_module.cpp)
+  target_compile_definitions(linker_exceptions_system_cxx PRIVATE YUKILINKER_TEST_EXCEPTION_CONSUMER=1)
+  target_compile_options(linker_exceptions_system_cxx PRIVATE -fexceptions -fno-emulated-tls)
+  target_link_libraries(linker_exceptions_system_cxx PRIVATE exception_sysrt)
+  target_link_options(linker_exceptions_system_cxx PRIVATE -nostdlib++ -Wl,-z,max-page-size=16384)
+  # -fno-exceptions consumer referencing a C++ ABI state API via namespace_host_import.
+  add_library(linker_exceptions_host_import SHARED exception_module.cpp)
+  target_compile_definitions(linker_exceptions_host_import PRIVATE YUKILINKER_TEST_EXCEPTION_HOST_IMPORT=1)
+  target_compile_options(linker_exceptions_host_import PRIVATE -fno-exceptions -fno-stack-protector)
+  target_link_options(linker_exceptions_host_import PRIVATE -nodefaultlibs -Wl,--as-needed -lc
+    -Wl,--unresolved-symbols=ignore-in-object-files,-z,max-page-size=16384)
+  # Wrapper with no unwind/exception symbols itself whose child binds the system C++ ABI.
+  add_library(linker_exceptions_sys_wrapper SHARED exception_module.cpp)
+  target_compile_definitions(linker_exceptions_sys_wrapper PRIVATE YUKILINKER_TEST_EXCEPTION_WRAPPER=1)
+  target_compile_options(linker_exceptions_sys_wrapper PRIVATE -fno-exceptions -fno-stack-protector)
+  target_link_libraries(linker_exceptions_sys_wrapper PRIVATE linker_exceptions_system_cxx)
+  target_link_options(linker_exceptions_sys_wrapper PRIVATE -nodefaultlibs -Wl,--as-needed -lc
+    -Wl,-z,max-page-size=16384)
+  add_dependencies(c_host linker_exceptions linker_exceptions_exported linker_exceptions_dead
+    linker_exceptions_private_cxx exception_sysrt linker_exceptions_system_cxx
+    linker_exceptions_host_import linker_exceptions_sys_wrapper)
   target_compile_definitions(c_host PRIVATE YUKILINKER_TEST_EXCEPTIONS=1)
+  if(test_api GREATER_EQUAL 30)
+    add_library(linker_sys_unwind SHARED exception_module.cpp)
+    target_compile_definitions(linker_sys_unwind PRIVATE YUKILINKER_TEST_SYS_UNWIND=1)
+    target_compile_options(linker_sys_unwind PRIVATE -fno-exceptions -fno-stack-protector)
+    target_link_options(linker_sys_unwind PRIVATE -nodefaultlibs -Wl,--as-needed -lc
+      -Wl,-z,max-page-size=16384)
+    add_dependencies(c_host linker_sys_unwind)
+    target_compile_definitions(c_host PRIVATE YUKILINKER_TEST_SYS_UNWIND=1)
+  endif()
 endif()
 add_executable(cpp_host cpp_host.cpp)
 add_dependencies(cpp_host linker_module linker_lifecycle)
@@ -98,10 +157,6 @@ if(NOT YUKILINKER_CFI)
   endforeach()
   target_link_options(dl_export_global PRIVATE -Wl,-z,global,--hash-style=sysv)
   add_dependencies(cpp_host key_consumer premap_track premap_ifunc dl_export dl_export_global)
-  set(test_api "${ANDROID_PLATFORM_LEVEL}")
-  if(NOT test_api)
-    set(test_api "${CMAKE_SYSTEM_VERSION}")
-  endif()
   # Ordinary pre-Q NDK output: a shared C++ runtime imports the accessor, while
   # a static one supplies a weak definition which can also be bound locally.
   foreach(form weak shared direct local wrapped_local wrapped_keys stripped consumer versioned lookup_root

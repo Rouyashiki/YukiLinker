@@ -907,6 +907,59 @@ bool validate_versions(ImageState* image) {
 }
 
 #if YUKILINKER_FULL
+bool is_unwind_or_exception_symbol(const char* name) {
+  if (!name || name[0] != '_') return false;
+  if (strncmp(name, "__gxx_personality_", 18) == 0 || strncmp(name, "_Unwind_", 8) == 0 ||
+      strncmp(name, "___Unwind_", 10) == 0 || strncmp(name, "__aeabi_unwind_cpp_pr", 21) == 0 ||
+      strncmp(name, "__gnu_Unwind_", 13) == 0 || strncmp(name, "__register_frame_info", 21) == 0 ||
+      strncmp(name, "__deregister_frame_info", 23) == 0) {
+    return true;
+  }
+  static constexpr const char* const kExact[] = {
+      "__cxa_allocate_exception",
+      "__cxa_free_exception",
+      "__cxa_allocate_dependent_exception",
+      "__cxa_free_dependent_exception",
+      "__cxa_init_primary_exception",
+      "__cxa_throw",
+      "__cxa_throw_bad_array_new_length",
+      "__cxa_rethrow",
+      "__cxa_rethrow_primary_exception",
+      "__cxa_current_primary_exception",
+      "__cxa_increment_exception_refcount",
+      "__cxa_decrement_exception_refcount",
+      "__cxa_begin_catch",
+      "__cxa_end_catch",
+      "__cxa_get_exception_ptr",
+      "__cxa_current_exception_type",
+      "__cxa_uncaught_exception",
+      "__cxa_uncaught_exceptions",
+      "__cxa_get_globals",
+      "__cxa_get_globals_fast",
+      "__cxa_call_unexpected",
+      "__cxa_call_terminate",
+      "__cxa_terminate_handler",
+      "__cxa_unexpected_handler",
+      "__cxa_bad_cast",
+      "__cxa_bad_typeid",
+      "__cxa_begin_cleanup",
+      "__cxa_end_cleanup",
+      "__cxa_type_match",
+      "__gcc_personality_v0",
+      "__gnu_unwind_frame",
+      "__gnu_unwind_execute",
+      "__gnu_end_cleanup",
+      "__register_frame",
+      "__deregister_frame",
+      "__unw_add_dynamic_fde",
+      "__unw_remove_dynamic_fde",
+  };
+  for (const char* exact : kExact) {
+    if (strcmp(name, exact) == 0) return true;
+  }
+  return false;
+}
+
 bool rebindable_emutls_accessor(const ImageState* image, const ElfW(Sym) & symbol) {
   if ((symbol.st_other & 3) != STV_DEFAULT) return false;
   if (symbol.st_shndx != SHN_UNDEF &&
@@ -1020,10 +1073,18 @@ const char* classify_runtime_symbols(ImageState* image) {
     if (!strcmp(name, "__emutls_get_address") || !strncmp(name, "__emutls_v.", 11)) return name;
 #endif
     if (image->host) continue;
+#if YUKILINKER_FULL
+    if (is_unwind_or_exception_symbol(name)) {
+      image->has_unwind_symbols = true;
+      continue;
+    }
+    if (strcmp(name, "__cfi_check") == 0 || strncmp(name, "__cfi_slowpath", 14) == 0) return name;
+#else
     if (strcmp(name, "__cfi_check") == 0 || strncmp(name, "__cfi_slowpath", 14) == 0 ||
         strcmp(name, "__cxa_throw") == 0 || strncmp(name, "_Unwind_", 8) == 0 ||
         strcmp(name, "__gxx_personality_v0") == 0)
       return name;
+#endif
   }
 #if YUKILINKER_FULL
   // Defining an exported thread_local does not emit an accessor when only other DSOs touch it.

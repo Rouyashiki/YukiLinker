@@ -1,10 +1,66 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
+#if defined(YUKILINKER_TEST_EXCEPTION_DEAD_EXPORTS)
+extern "C" int exception_answer() { return 42; }
+#elif defined(YUKILINKER_TEST_EXCEPTION_HOST_IMPORT)
+extern "C" int __cxa_uncaught_exceptions();  // NOLINT(bugprone-reserved-identifier)
+extern "C" int exception_host_import_uncaught() { return __cxa_uncaught_exceptions(); }
+#elif defined(YUKILINKER_TEST_EXCEPTION_WRAPPER)
+extern "C" int exception_caught_count(int* cleaned);
+extern "C" int exception_wrapper_call(int* cleaned) { return exception_caught_count(cleaned); }
+#elif defined(YUKILINKER_TEST_SYS_UNWIND)
+#include <unwind.h>
+
+namespace {
+_Unwind_Reason_Code count_sys_frame(_Unwind_Context*, void* opaque) {
+  ++*static_cast<int*>(opaque);
+  return _URC_NO_REASON;
+}
+}  // namespace
+
+extern "C" int exception_sys_backtrace() {
+  int frames = 0;
+  _Unwind_Backtrace(count_sys_frame, &frames);
+  return frames;
+}
+#elif defined(YUKILINKER_TEST_EXCEPTION_CONSUMER)
+#include <stdint.h>
+
+namespace {
+struct Cleanup {
+  int* count;
+  ~Cleanup() {
+    if (count) ++*count;
+  }
+};
+
+[[noreturn]] void raise(int* count) {
+  // Its destructor is the assertion target on the exception exit path.
+  Cleanup cleanup{count};  // NOLINT(clang-analyzer-deadcode.DeadStores)
+  throw 73;
+}
+}  // namespace
+
+extern "C" {
+int exception_caught_count(int* cleaned) {
+  try {
+    raise(cleaned);
+  } catch (int value) {
+    return value;
+  }
+}
+uintptr_t exception_throw_escape(uintptr_t, uintptr_t, uintptr_t, uintptr_t opaque) {
+  // The four-word bridge carries this round-tripped pointer as an ABI word.
+  raise(reinterpret_cast<int*>(opaque));  // NOLINT(performance-no-int-to-ptr)
+}
+}
+#else
 #include <link.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <unwind.h>
 
 #include "yukilinker.h"
 
@@ -30,6 +86,11 @@ struct Cleanup {
   // Its destructor is the assertion target on the exception exit path.
   Cleanup cleanup{count};  // NOLINT(clang-analyzer-deadcode.DeadStores)
   throw 73;
+}
+
+_Unwind_Reason_Code count_frame(_Unwind_Context*, void* opaque) {
+  ++*static_cast<int*>(opaque);
+  return _URC_NO_REASON;
 }
 
 __attribute__((constructor)) void initialize() {
@@ -93,6 +154,11 @@ uintptr_t exception_four(uintptr_t action, uintptr_t first, uintptr_t second, ui
 }
 void exception_configure(int* counts) { state = counts; }
 int exception_answer() { return 42; }
+int exception_backtrace() {
+  int frames = 0;
+  _Unwind_Backtrace(count_frame, &frames);
+  return frames;
+}
 int exception_caught() {
   try {
     raise(&state[3]);
@@ -131,3 +197,4 @@ void* exception_resolve() {
 }
 int exception_ifunc() __attribute__((ifunc("exception_resolve")));
 }
+#endif

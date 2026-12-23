@@ -49,6 +49,17 @@ the containing Core. A host that maps Core outside Bionic must include Core's
 program headers in `system_iterate_phdr`; ARM32 uses those headers to locate its
 exception index as well.
 
+`PRIVATE` accepts modules and private dependency closures that supply their own
+unwind and C++ exception ABI definitions within the same private context,
+including default-visibility static `libc++abi`/`libunwind` exports and private
+shared C++ runtimes. Unreferenced exported exception or unwind symbols do not
+cause refusal. When an unwind or C++ exception ABI relocation resolves to the
+system linker, a host import, a trusted runtime image, or another private
+namespace context, `PRIVATE` returns `UNSUPPORTED` at `RELOCATIONS` before
+running module code (`YUKILINKER_C_EXECUTION_NOT_STARTED` and
+`execution_started == 0` when system dependencies are already resident) so the
+host can fall back to `SYSTEM`.
+
 ## TLS and executable mappings
 
 For an API 26 target, the NDK implements C and C++ thread-local variables with

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
+#include <cstddef>
+
 #include "../internal/runtime_model.hpp"
 
 namespace yukilinker::internal {
@@ -21,6 +23,32 @@ int open_candidate(const char* path) {
   }
   return fd;
 }
+
+#if defined(YUKILINKER_RUNTIME)
+bool read_host_unload_count(ImageState* image, uint64_t* subs) {
+  struct UnloadCount {
+    uint64_t value = 0;
+    bool found = false;
+  } state{};
+  {
+    CallbackGuard callback_scope(image);
+    (void)host_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t size, void* opaque) -> int {
+          constexpr size_t kNeeded =
+              offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(info->dlpi_subs);
+          if (!info || size < kNeeded || info->dlpi_adds == 0) return 0;
+          auto* out = static_cast<UnloadCount*>(opaque);
+          out->value = info->dlpi_subs;
+          out->found = true;
+          return 1;
+        },
+        &state);
+  }
+  if (!state.found) return false;
+  *subs = state.value;
+  return true;
+}
+#endif
 
 }  // namespace
 
@@ -181,6 +209,7 @@ LinkResolution resolve_through_links(ImageState* requester, const char* name, in
       CallbackGuard callback_scope(requester);
       handle = host_dlopen_reported(name, flags | RTLD_NOLOAD, requester);
     }
+    const bool noload = handle != nullptr;
     if (!handle && (flags & RTLD_NOLOAD) == 0) {
       {
         CallbackGuard callback_scope(requester);
@@ -192,6 +221,7 @@ LinkResolution resolve_through_links(ImageState* requester, const char* name, in
     if (handle) {
       result.outcome = LinkOutcome::kSystem;
       result.system_handle = handle;
+      result.system_noload = noload;
       return result;
     }
   }
@@ -263,6 +293,7 @@ bool open_dependencies(ImageState* image, const DynamicParse& parse) {
           continue;
         case LinkOutcome::kSystem:
           dependency->system_handle = linked.system_handle;
+          dependency->system_noload = linked.system_noload;
           dependency->linked = true;
           continue;
         case LinkOutcome::kBusy:
@@ -282,6 +313,7 @@ bool open_dependencies(ImageState* image, const DynamicParse& parse) {
         dependency->system_handle =
             host_dlopen_reported(name, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD, image);
       }
+      if (dependency->system_handle) dependency->system_noload = true;
       if (!dependency->system_handle) {
         if (image->namespace_id != 0)
           return fail(YUKILINKER_C_DEPENDENCY_MISSING, YUKILINKER_C_DEPENDENCIES, name);
@@ -339,11 +371,23 @@ bool close_dependencies(ImageState* image) {
   for (Dependency* dependency = image->dependencies; dependency != nullptr;
        dependency = dependency->next) {
     if (dependency->system_handle != nullptr) {
+      bool may_execute = !dependency->system_noload || image->executed;
+#if defined(YUKILINKER_RUNTIME)
+      uint64_t subs_before = 0;
+      const bool can_enter = dependency->close_call.state != CleanupState::Cleared &&
+                             !exit_cleanup_uncertain() &&
+                             dependency->close_call.state != CleanupState::Calling &&
+                             dependency->close_call.state != CleanupState::Uncertain;
+      if (!may_execute && can_enter) {
+        if (!read_host_unload_count(image, &subs_before)) may_execute = true;
+        if (dependency->system_handle == nullptr) continue;
+      }
+#endif
 #if YUKILINKER_FULL
       ++g_host_closes_in_flight;
 #endif
-      const auto closed =
-          host_dlclose_checked(dependency->system_handle, image, dependency->close_call);
+      const auto closed = host_dlclose_checked(dependency->system_handle, image,
+                                               dependency->close_call, may_execute);
 #if YUKILINKER_FULL
       --g_host_closes_in_flight;
 #endif
@@ -356,6 +400,9 @@ bool close_dependencies(ImageState* image) {
       // The image is retired all the same, so the close succeeds; the shutdown reports the
       // library, as a host import it failed to close.
       if (closed.status != 0) {
+#if defined(YUKILINKER_RUNTIME)
+        if (!may_execute) modules_note_system_call_locked(true);
+#endif
 #if YUKILINKER_FULL
         g_host_import_leaked = true;
 #endif
@@ -363,6 +410,14 @@ bool close_dependencies(ImageState* image) {
                      image->origin);
         host_log_error("yukilinker: a system dependency of %s could not be closed", image->origin);
       }
+#if defined(YUKILINKER_RUNTIME)
+      else if (!may_execute) {
+        uint64_t subs_after = 0;
+        if (exit_cleanup_uncertain() || !read_host_unload_count(image, &subs_after) ||
+            subs_after != subs_before)
+          modules_note_system_call_locked(true);
+      }
+#endif
     }
   }
   return true;
